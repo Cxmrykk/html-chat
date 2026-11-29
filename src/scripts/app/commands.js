@@ -7,7 +7,6 @@ import {
   setSession,
   persistPrefs,
   persistConfig,
-  invalidateContext,
 } from '../store/state.js';
 import * as conversation from '../services/conversation.js';
 import * as settings from '../services/settings.js';
@@ -20,7 +19,8 @@ import { isRetryable, isCollapsed, messageMarkdown } from '../ui/components/mess
 import { setSettingsEditorValue } from '../ui/components/input-area.js';
 import { hydrateConnectionForm } from '../ui/components/connection-form.js';
 import { syncExpandedImage } from '../ui/components/attachments.js';
-import { scrollToMessage } from '../ui/views/chat-view.js';
+import { scrollToMessage, positionAtEnd } from '../ui/views/chat-view.js';
+import { rowAt } from '../ui/rows.js';
 import { sourceBlocks } from '../ui/markdown.js';
 import { isSendable, isEditable, isThinking, isPreamble } from '../core/roles.js';
 import { attachmentsOf } from '../core/attachments.js';
@@ -57,16 +57,24 @@ const COPIED_MS = 1500;
  * Helpers
  * ------------------------------------------------------------------ */
 
-/** Back to the transcript from the settings or the chats page. */
-function showTranscript(patch = {}) {
-  setSession({
-    view: 'chat',
-    settingsPage: 'main',
-    activeSettingKey: null,
-    settingsDraft: null,
-    editingThinking: false,
-    ...patch,
-  });
+/**
+ * Back to the transcript from the settings or the chats page. `silent`
+ * switches the view without redrawing anything: for an action that is about
+ * to show another chat, so the one on screen is not drawn first for nothing.
+ * The caller emits `EVENTS.SESSION` once the new chat is up.
+ */
+function showTranscript(patch = {}, { silent = false } = {}) {
+  setSession(
+    {
+      view: 'chat',
+      settingsPage: 'main',
+      activeSettingKey: null,
+      settingsDraft: null,
+      editingThinking: false,
+      ...patch,
+    },
+    { silent },
+  );
 }
 
 /**
@@ -207,7 +215,7 @@ function setSearch(patch) {
 /** Scroll a message of the open chat into view, and flash it. */
 function revealMessage(index) {
   scrollToMessage(index);
-  const element = $(`#chat-container .msg[data-index="${index}"]`);
+  const element = rowAt(index);
   if (!element) return;
   element.classList.add('flash');
   setTimeout(() => element.classList.remove('flash'), REVEAL_MS);
@@ -402,16 +410,19 @@ export const commands = {
   'chat.new': async ({ event } = {}) => {
     if (event?.altKey) return importFile(null);
     stopEditing();
-    showTranscript();
+    showTranscript({}, { silent: true });
     await conversation.createChat();
     collapseSidebarOnMobile();
+    emit(EVENTS.SESSION);
     $('#chat-input')?.focus();
     return undefined;
   },
 
   /**
    * Open a chat. From a search result on the chats page (`key`, the index of
-   * the first matching message), that message is scrolled into view.
+   * the first matching message), that message is scrolled into view. The
+   * chat is drawn once: the view switches silently, the chat opens, and only
+   * then does the rest of the page follow.
    */
   'chat.open': async ({ event, id, key }) => {
     if (event?.altKey) {
@@ -425,12 +436,22 @@ export const commands = {
       return;
     }
     const fromSearch = state.session.view === 'chats';
+    const at = Number.parseInt(key, 10);
     stopEditing();
-    showTranscript();
+
+    // Already on screen: nothing to rebuild, only the place opening it puts you.
+    if (state.session.view === 'chat' && id === state.data.currentChatId && !state.session.editingThinking) {
+      positionAtEnd();
+      collapseSidebarOnMobile();
+      emit(EVENTS.SESSION);
+      return;
+    }
+
+    showTranscript({}, { silent: true });
     await conversation.openChat(id);
     collapseSidebarOnMobile();
+    emit(EVENTS.SESSION);
 
-    const at = Number.parseInt(key, 10);
     if (fromSearch && Number.isInteger(at)) revealMessage(at);
   },
 
@@ -509,8 +530,10 @@ export const commands = {
     const name = chatName(chat);
     if (name && !confirm(`Delete "${name}"? This cannot be undone.`)) return;
     if (id === state.data.currentChatId) stopEditing();
-    if (state.session.view === 'settings') showTranscript();
+    const leaving = state.session.view === 'settings';
+    if (leaving) showTranscript({}, { silent: true });
     await conversation.removeChat(id);
+    if (leaving) emit(EVENTS.SESSION);
   },
 
   /* ---- chats page ---- */
@@ -664,7 +687,7 @@ export const commands = {
       { silent: true },
     );
     syncExpandedImage();
-    $('#chat-container .attachment.expanded')?.scrollIntoView({ block: 'nearest' });
+    rowAt(index)?.querySelector('.attachment.expanded')?.scrollIntoView({ block: 'nearest' });
   },
 
   /** Close the opened image: X, or Esc. */
@@ -994,8 +1017,9 @@ export const commands = {
 
   'message.fork': async ({ index }) => {
     stopEditing();
-    showTranscript();
+    showTranscript({}, { silent: true });
     await conversation.forkChat(index);
+    emit(EVENTS.SESSION);
   },
 
   'message.retry': async ({ index }) => {
@@ -1060,7 +1084,6 @@ export const commands = {
       jsExecution: $('#cfg-js-exec').checked,
       imageGeneration: $('#cfg-image-gen')?.checked ?? false,
     });
-    invalidateContext();
     await models.refreshModels();
   },
 

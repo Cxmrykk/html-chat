@@ -46,12 +46,12 @@ function resolveFlag(stored, key) {
 }
 
 export async function loadPrefs() {
-  const [sidebarHidden, titleHidden, promptHeight, currentChatId, theme] = await Promise.all([
-    idb.get(KEYS.sidebarHidden),
-    idb.get(KEYS.titleHidden),
-    idb.get(KEYS.promptHeight),
-    idb.get(KEYS.currentChatId),
-    idb.get(KEYS.theme),
+  const [sidebarHidden, titleHidden, promptHeight, currentChatId, theme] = await idb.getMany([
+    KEYS.sidebarHidden,
+    KEYS.titleHidden,
+    KEYS.promptHeight,
+    KEYS.currentChatId,
+    KEYS.theme,
   ]);
 
   const prefs = {
@@ -67,13 +67,14 @@ export async function loadPrefs() {
   return prefs;
 }
 
+/** Every preference in one transaction. */
 export async function savePrefs({ sidebarHidden, titleHidden, promptHeight, currentChatId, theme }) {
   syncMirror({ sidebarHidden, titleHidden, theme });
-  await Promise.all([
-    idb.set(KEYS.sidebarHidden, sidebarHidden),
-    idb.set(KEYS.titleHidden, titleHidden),
-    idb.set(KEYS.promptHeight, promptHeight),
-    idb.set(KEYS.currentChatId, currentChatId || ''),
-    idb.set(KEYS.theme, theme || 'light'),
+  await idb.setMany([
+    [KEYS.sidebarHidden, sidebarHidden],
+    [KEYS.titleHidden, titleHidden],
+    [KEYS.promptHeight, promptHeight],
+    [KEYS.currentChatId, currentChatId || ''],
+    [KEYS.theme, theme || 'light'],
   ]);
 }

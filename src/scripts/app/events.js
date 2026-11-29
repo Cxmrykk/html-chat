@@ -155,14 +155,14 @@ function installEditSelection() {
 function installCodeCollapseDelegation() {
   document.addEventListener('click', (event) => {
     if (event.ctrlKey || event.metaKey) return;
+    const pre = event.target.closest('pre.collapsible-code');
+    if (!pre) return;
     if (event.target.closest('.msg.editing > .msg-content')) return;
 
     // Ignore if user is selecting text
     const selection = window.getSelection();
-    if (selection && selection.toString().trim() !== '') return;
+    if (selection && !selection.isCollapsed && selection.toString().trim() !== '') return;
 
-    const pre = event.target.closest('pre.collapsible-code');
-    if (!pre) return;
     if (isOnScrollbar(pre, event) || scrolledJustNow(pre)) return;
 
     toggleCodeBlock(pre, { clientY: event.clientY });
@@ -297,20 +297,70 @@ function installAttachmentInput() {
   });
 }
 
-/** Body classes that drive the modifier-key hover styling. */
+/**
+ * While Ctrl (or Cmd) is held, whatever a Ctrl+Click would act on shows it:
+ * the code block, inline code or formula under the mouse, the model dropdown,
+ * or a chat in the sidebar. Only those elements get the `ctrl-target` class.
+ * A class on <body> would make the browser restyle every code block and
+ * formula in a long transcript each time the key went down, which is what
+ * made Ctrl+V and Ctrl+Enter stall.
+ */
+const CTRL_TARGET = 'ctrl-target';
+
 function installModifierTracking() {
-  const toggle = (event) => {
-    if (event.key === 'Control' || event.key === 'Meta') {
-      document.body.classList.toggle('ctrl-down', event.type === 'keydown');
+  let held = false;
+  let hovered = null;
+  let marked = [];
+
+  const sync = () => {
+    const next = [];
+    if (held && hovered instanceof Element && hovered.isConnected) {
+      const block = hovered.closest('pre') || hovered.closest('code');
+      for (const element of [
+        hovered.closest('.katex'),
+        block,
+        hovered.closest('#model-select'),
+        hovered.closest('.chat-item'),
+      ]) {
+        if (element && !next.includes(element)) next.push(element);
+      }
     }
-    if (event.key === 'Alt') {
-      document.body.classList.toggle('alt-down', event.type === 'keydown');
+    for (const element of marked) {
+      if (!next.includes(element)) element.classList.remove(CTRL_TARGET);
     }
+    for (const element of next) {
+      if (!element.classList.contains(CTRL_TARGET)) element.classList.add(CTRL_TARGET);
+    }
+    marked = next;
   };
-  window.addEventListener('keydown', toggle);
-  window.addEventListener('keyup', toggle);
+
+  document.addEventListener(
+    'mouseover',
+    (event) => {
+      hovered = event.target;
+      if (held || marked.length) sync();
+    },
+    { passive: true },
+  );
+  document.documentElement.addEventListener('mouseleave', () => {
+    hovered = null;
+    if (marked.length) sync();
+  });
+
+  const isModifier = (event) => event.key === 'Control' || event.key === 'Meta';
+  window.addEventListener('keydown', (event) => {
+    if (!isModifier(event) || held) return;
+    held = true;
+    sync();
+  });
+  window.addEventListener('keyup', (event) => {
+    if (!isModifier(event)) return;
+    held = false;
+    sync();
+  });
   window.addEventListener('blur', () => {
-    document.body.classList.remove('ctrl-down', 'alt-down');
+    held = false;
+    sync();
   });
 }
 

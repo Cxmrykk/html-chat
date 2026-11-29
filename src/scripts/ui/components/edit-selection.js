@@ -1,5 +1,6 @@
 import { $ } from '../dom.js';
 import { state, currentChat } from '../../store/state.js';
+import { rowAt } from '../rows.js';
 
 /**
  * The dotted outline around the part of a message being edited.
@@ -15,13 +16,15 @@ import { state, currentChat } from '../../store/state.js';
  * whole, but there is nothing to outline, so no outline is drawn.
  *
  * Any render that touches the edited row calls `syncEditSelection` afterwards;
- * it is idempotent and cheap.
+ * it is idempotent and cheap: there is only ever one outline, and it is kept
+ * track of rather than searched for.
  */
 
 const OUTSET_PX = 4;
 
 let observer = null;
 let observed = null;
+let overlay = null;
 
 function watch(element) {
   if (observed === element) return;
@@ -32,10 +35,9 @@ function watch(element) {
   observer.observe(element);
 }
 
-function removeOverlays(container, keep = null) {
-  for (const overlay of container.querySelectorAll('.edit-selection')) {
-    if (overlay !== keep) overlay.remove();
-  }
+function dropOverlay() {
+  overlay?.remove();
+  overlay = null;
 }
 
 /**
@@ -52,7 +54,7 @@ function findTarget(container) {
   const message = currentChat()?.messages[index];
   if (!message || (message.content || '') !== source) return null;
 
-  const element = container.querySelector(`.msg[data-index="${index}"]`);
+  const element = rowAt(index, container);
   const content = element?.querySelector(':scope > .msg-content');
   return element && content ? { element, content, range } : null;
 }
@@ -81,28 +83,21 @@ export function syncEditSelection() {
 
   const target = findTarget(container);
   if (!target) {
-    removeOverlays(container);
+    dropOverlay();
     watch(null);
     return;
   }
 
   const { element, content, range } = target;
-  let overlay = element.querySelector(':scope > .edit-selection');
-  removeOverlays(container, overlay);
+  if (overlay && overlay.parentElement !== element) dropOverlay();
 
+  // Everything is measured before anything is written.
   const span = selectedSpan(content, range);
   if (!span) {
-    overlay?.remove();
+    dropOverlay();
     // Still watched: text typed and saved later gives the row blocks to outline.
     watch(element);
     return;
-  }
-
-  if (!overlay) {
-    overlay = document.createElement('div');
-    overlay.className = 'edit-selection';
-    overlay.setAttribute('aria-hidden', 'true');
-    element.appendChild(overlay);
   }
 
   // Absolute offsets are measured from the padding edge, inside the row's
@@ -111,6 +106,13 @@ export function syncEditSelection() {
   const box = content.getBoundingClientRect();
   const originX = row.left + element.clientLeft;
   const originY = row.top + element.clientTop;
+
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.className = 'edit-selection';
+    overlay.setAttribute('aria-hidden', 'true');
+    element.appendChild(overlay);
+  }
 
   overlay.style.left = `${box.left - originX - OUTSET_PX}px`;
   overlay.style.top = `${span.top - originY - OUTSET_PX}px`;

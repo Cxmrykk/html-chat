@@ -187,10 +187,11 @@
   height: 1em;
 }
 
-body.ctrl-down .chat-item:hover {
+/* Ctrl (or Cmd) held over a chat: a click copies its transcript (`app/events.js`). */
+.chat-item.ctrl-target {
   background: var(--bg-soft-hover);
 }
 
-body.ctrl-down .chat-item-title {
+.chat-item.ctrl-target .chat-item-title {
   cursor: copy !important;
 }

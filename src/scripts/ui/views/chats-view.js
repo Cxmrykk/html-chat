@@ -3,12 +3,14 @@ import { state, currentChat } from '../../store/state.js';
 import { escapeHTML } from '../../core/format.js';
 import { pickNumber } from '../../core/values.js';
 import { GLOBAL_SETTINGS } from '../../core/settings-schema.js';
+import { isThinking } from '../../core/roles.js';
+import { roundsOf } from '../../core/thinking.js';
 import { groupChatsByDate, chatTimestamp, chatTimeLabel } from '../../core/chat-dates.js';
 import { createMatcher, searchChat } from '../../core/chat-search.js';
-import { chatName, chatPreview } from '../../core/chat-summary.js';
+import { chatName } from '../../core/chat-summary.js';
 import { messageMarkdown } from '../components/message.js';
 import { actionRowHTML } from '../components/settings-list.js';
-import { chatStatsLabel, chatActionsHTML } from '../components/chat-list.js';
+import { chatStatsLabel, chatPreviewOf, chatActionsHTML } from '../components/chat-list.js';
 
 /**
  * The chats page, opened from the Your Chats heading. It opens with the
@@ -21,10 +23,48 @@ import { chatStatsLabel, chatActionsHTML } from '../components/chat-list.js';
  * the list to chats whose text matches — every message as copy would give it,
  * reasoning and tool calls included — and shows how many matches each has,
  * with the first in context. Clicking a result opens the chat at the message
- * it was found in.
+ * it was found in. Each message's searchable text is worked out once and
+ * kept until the message changes.
  */
 
 const NO_MESSAGES = 'No messages yet.';
+
+/** message -> { signature, text }: the searchable text, while the message is unchanged. */
+const searchText = new WeakMap();
+
+/**
+ * What tells one state of a message from another, as far as its text goes.
+ * Ordinary messages are replaced or reassigned when edited; a thinking
+ * message only grows while its turn runs.
+ */
+function signatureOf(message) {
+  if (!isThinking(message)) return [message.content, message.attachments];
+  if (message.active) return null;
+  let answered = 0;
+  let calls = 0;
+  let thought = 0;
+  for (const round of roundsOf(message)) {
+    thought += (round?.thinking?.length || 0) + (round?.text?.length || 0);
+    for (const call of Array.isArray(round?.calls) ? round.calls : []) {
+      calls++;
+      if (typeof call?.result === 'string') answered += 1 + call.result.length;
+    }
+  }
+  return [message.rounds, message.rounds?.length, calls, answered, thought];
+}
+
+function sameSignature(a, b) {
+  return Boolean(a) && Boolean(b) && a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+function textOf(message) {
+  const signature = signatureOf(message);
+  const cached = searchText.get(message);
+  if (cached && sameSignature(cached.signature, signature)) return cached.text;
+  const text = messageMarkdown(message);
+  if (signature) searchText.set(message, { signature, text });
+  return text;
+}
 
 function noteHTML(text, extra = '') {
   return `<p class="settings-note${extra ? ` ${extra}` : ''}">${escapeHTML(text)}</p>`;
@@ -126,7 +166,7 @@ function rowHTML(chat, hit) {
 
   const body = hit
     ? snippetHTML(hit)
-    : `<span class="chat-result-preview">${escapeHTML(chatPreview(chat) || NO_MESSAGES)}</span>`;
+    : `<span class="chat-result-preview">${escapeHTML(chatPreviewOf(chat) || NO_MESSAGES)}</span>`;
 
   const title = hit
     ? 'Open this chat at the first match (Export: Alt+Click · Copy transcript: Ctrl+Click)'
@@ -170,7 +210,6 @@ function listHTML() {
     return noteHTML(summary) + groupsHTML(chats.map((chat) => ({ chat, hit: null })));
   }
 
-  const textOf = (message) => messageMarkdown(message);
   const entries = chats
     .map((chat) => ({ chat, hit: searchChat(chat, matcher, textOf) }))
     .filter((entry) => entry.hit);

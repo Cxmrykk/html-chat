@@ -3,6 +3,7 @@ import { EVENTS } from './events.js';
 import * as chatsRepo from '../data/chats-repo.js';
 import * as configRepo from '../data/config-repo.js';
 import * as prefsRepo from '../data/prefs-repo.js';
+import { computeChatStats, isCurrentStats } from '../core/chat-summary.js';
 
 const emitter = createEmitter();
 export const on = emitter.on;
@@ -86,8 +87,6 @@ export const state = {
      */
     generation: { active: false, phase: 'idle', tool: null, loop: 0, maxLoops: 0 },
     completionAbort: null,
-    /** chat id -> its token and image count, as shown in the chat lists. */
-    chatStats: new Map(),
     /** Discovery status; the list itself is cached in `data.config.models`. */
     models: { loading: false, error: null },
     modelsAbort: null,
@@ -115,12 +114,6 @@ export function setSession(patch, { silent = false } = {}) {
   if (!silent) emit(EVENTS.SESSION);
 }
 
-/** What `chatId` would send may have changed: its counts are worked out again. */
-export function invalidateContext(chatId = state.data.currentChatId) {
-  if (chatId) state.runtime.chatStats.delete(chatId);
-  emit(EVENTS.CONTEXT, { chatId });
-}
-
 export function setGeneration(patch) {
   Object.assign(state.runtime.generation, patch);
   emit(EVENTS.GENERATION);
@@ -132,8 +125,124 @@ export function setModelStatus(patch) {
 }
 
 /* ------------------------------------------------------------------ *
- * Persistence
+ * Chat counts
+ *
+ * The token and image counts the chat lists show are kept on each chat as
+ * `chat.stats` (`core/chat-summary.js`) and stored with it, so nothing is
+ * counted on load or on a redraw. When a chat's messages change, it is marked
+ * stale and counted again a moment later, when the browser is idle, a few
+ * chats at a time; `EVENTS.CONTEXT` then says its counts changed. A chat
+ * about to be written is counted first, so what is stored is never stale.
  * ------------------------------------------------------------------ */
+
+/** How long after a change a chat is counted again; changes in between are counted once. */
+const STATS_DELAY_MS = 300;
+/** At most this long per idle slice is spent counting. */
+const STATS_BUDGET_MS = 12;
+
+const staleStats = new Set();
+let statsTimer = null;
+
+function whenIdle(run) {
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1000 });
+  else setTimeout(run, 0);
+}
+
+function refreshStats(chat) {
+  chat.stats = computeChatStats(chat);
+  staleStats.delete(chat.id);
+  emit(EVENTS.CONTEXT, { chatId: chat.id });
+}
+
+function runStats() {
+  statsTimer = null;
+  const started = performance.now();
+  for (const id of [...staleStats]) {
+    if (performance.now() - started > STATS_BUDGET_MS) {
+      scheduleStats(0);
+      return;
+    }
+    const chat = findChat(id);
+    if (!chat) {
+      staleStats.delete(id);
+      continue;
+    }
+    refreshStats(chat);
+    // The stored record must carry the new counts too.
+    if (!pendingWrites.has(id)) queueWrite(id);
+  }
+}
+
+function scheduleStats(delay = STATS_DELAY_MS) {
+  if (statsTimer !== null) return;
+  statsTimer = setTimeout(() => whenIdle(runStats), delay);
+}
+
+/**
+ * What `chatId` would send changed: its counts are worked out again shortly.
+ * Only for changes to its messages; nothing else affects the counts.
+ */
+export function invalidateContext(chatId = state.data.currentChatId) {
+  if (!chatId) return;
+  staleStats.add(chatId);
+  scheduleStats();
+}
+
+/**
+ * The counts of a chat as last worked out, or null when it has none yet (a
+ * chat from before counts were stored, or an import), in which case it is
+ * counted shortly and `EVENTS.CONTEXT` follows.
+ */
+export function chatStatsOf(chat) {
+  if (!chat) return null;
+  if (isCurrentStats(chat.stats)) return chat.stats;
+  if (!staleStats.has(chat.id)) {
+    staleStats.add(chat.id);
+    scheduleStats();
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ *
+ * Persistence
+ *
+ * Writing a chat copies all of it, which for a long chat takes time on the
+ * main thread. So a chat is written a moment after it changes, once for any
+ * number of changes in between, and never in the middle of a click or a
+ * keystroke. Whatever is still waiting is written when the page is hidden or
+ * closed (`flushPersistence`). A chat deleted in the meantime is not written.
+ * ------------------------------------------------------------------ */
+
+const PERSIST_DELAY_MS = 300;
+
+/** chat id -> the timer of its pending write. */
+const pendingWrites = new Map();
+
+function queueWrite(id) {
+  if (pendingWrites.has(id)) return;
+  pendingWrites.set(
+    id,
+    setTimeout(() => writeChat(id), PERSIST_DELAY_MS),
+  );
+}
+
+function writeChat(id) {
+  if (!pendingWrites.has(id)) return Promise.resolve();
+  clearTimeout(pendingWrites.get(id));
+  pendingWrites.delete(id);
+
+  const chat = findChat(id);
+  if (!chat) return Promise.resolve();
+  if (staleStats.has(id) || !isCurrentStats(chat.stats)) refreshStats(chat);
+  return chatsRepo
+    .saveChat(chat)
+    .catch((error) => console.error(`Could not save chat ${id}:`, error));
+}
+
+/** Write every chat waiting to be written, now. */
+export function flushPersistence() {
+  return Promise.all([...pendingWrites.keys()].map(writeChat));
+}
 
 export function persistConfig() {
   return configRepo.saveConfig(state.data.config);
@@ -143,12 +252,16 @@ export function persistChatIndex() {
   return chatsRepo.saveChatIndex(state.data.chats);
 }
 
-/** Save a chat, stamped with when it last changed (what Auto-Purge goes by). */
+/**
+ * Stamp a chat with when it last changed (what Auto-Purge goes by), and save
+ * it shortly. Resolves at once: the write is queued, not awaited.
+ */
 export function persistChat(id = state.data.currentChatId) {
   const chat = findChat(id);
   if (!chat) return Promise.resolve();
   chat.updatedAt = Date.now();
-  return chatsRepo.saveChat(chat);
+  queueWrite(id);
+  return Promise.resolve();
 }
 
 export function persistPrefs() {

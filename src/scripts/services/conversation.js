@@ -19,6 +19,7 @@ import { buildApiMessages } from '../core/tool-calls.js';
 import { normalizeRoundReasoning } from '../core/reasoning.js';
 import { normalizeChat } from '../core/chats.js';
 import { chatsToPurge } from '../core/chat-retention.js';
+import { computeChatStats } from '../core/chat-summary.js';
 import {
   attachmentsOf,
   normalizeAttachment,
@@ -40,6 +41,9 @@ import { pickInteger, pickBoolean, pickNumber } from '../core/values.js';
 /**
  * Chat lifecycle and the send / tool-call loop. The chat always talks to a
  * text model; image models are reached only through the image tools.
+ *
+ * Opening, creating and deleting chats render first and save afterwards, so
+ * the screen never waits on storage.
  */
 
 const IDLE = { active: false, phase: 'idle', tool: null, loop: 0, maxLoops: 0 };
@@ -50,22 +54,23 @@ const IDLE = { active: false, phase: 'idle', tool: null, loop: 0, maxLoops: 0 };
 
 export async function createChat() {
   const id = Date.now().toString();
-  state.data.chats.unshift({ id, messages: [] });
+  const chat = { id, messages: [] };
+  chat.stats = computeChatStats(chat);
+  state.data.chats.unshift(chat);
   state.data.currentChatId = id;
-  invalidateContext();
-  await persistCurrentChat();
-  await persistPrefs();
   emit(EVENTS.CHATS);
   emit(EVENTS.MESSAGES);
+  await persistCurrentChat();
+  await persistPrefs();
   return id;
 }
 
+/** Opening a chat changes nothing in it, so its counts stand. */
 export async function openChat(id) {
   state.data.currentChatId = id;
-  invalidateContext();
-  await persistPrefs();
   emit(EVENTS.CHATS);
   emit(EVENTS.MESSAGES);
+  await persistPrefs();
 }
 
 /**
@@ -83,11 +88,10 @@ export async function removeChats(ids) {
   if (reopened) {
     state.data.currentChatId = state.data.chats.length ? state.data.chats[0].id : null;
   }
-  invalidateContext();
-  await chatsRepo.deleteChats([...doomed], state.data.chats);
-  await persistPrefs();
   emit(EVENTS.CHATS);
   if (reopened) emit(EVENTS.MESSAGES);
+  await chatsRepo.deleteChats([...doomed], state.data.chats);
+  await persistPrefs();
   return removed;
 }
 
@@ -120,19 +124,19 @@ export async function forkChat(messageIndex) {
   if (!chat) return;
 
   const id = Date.now().toString();
-  state.data.chats.unshift(
-    normalizeChat({
-      id,
-      messages: JSON.parse(JSON.stringify(chat.messages.slice(0, messageIndex + 1))),
-    }),
-  );
+  const fork = normalizeChat({
+    id,
+    messages: JSON.parse(JSON.stringify(chat.messages.slice(0, messageIndex + 1))),
+  });
+  delete fork.stats;
+  fork.stats = computeChatStats(fork);
+  state.data.chats.unshift(fork);
   state.data.currentChatId = id;
 
-  invalidateContext();
-  await persistCurrentChat();
-  await persistPrefs();
   emit(EVENTS.CHATS);
   emit(EVENTS.MESSAGES);
+  await persistCurrentChat();
+  await persistPrefs();
 }
 
 /* ------------------------------------------------------------------ *

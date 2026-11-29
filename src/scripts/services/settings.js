@@ -1,5 +1,5 @@
 import { EVENTS } from '../store/events.js';
-import { state, emit, persistConfig, invalidateContext } from '../store/state.js';
+import { state, emit, persistConfig } from '../store/state.js';
 import {
   GLOBAL_SETTINGS,
   PER_MODEL_KEYS,
@@ -25,6 +25,9 @@ import { trimImageCache } from './images.js';
  * Every setting function takes an optional `model`. Without one (or for a
  * setting that is not per-model) it works on the global value, which is the
  * default for every model; with one it works on that model's override.
+ *
+ * No setting changes a chat's token or image counts (they depend on its
+ * messages alone), so none of these recounts anything.
  */
 
 /** Settings that change what model discovery asks for, so the list is fetched again. */
@@ -86,10 +89,8 @@ async function afterMutation(keys) {
   // model, or filtered out, say) must not stay selected.
   if (keys.some((key) => MODEL_LIST_KEYS.includes(key))) ensureActiveModel();
   await persistConfig();
-  // Extra models change the dropdown; tool settings change what every
-  // request carries.
+  // Extra models change the dropdown.
   emit(EVENTS.MODELS);
-  invalidateContext();
   // Not awaited: the dropdown shows its loading state meanwhile.
   if (keys.some((key) => DISCOVERY_KEYS.includes(key))) refreshModels();
   // Not awaited: a smaller cap evicts the oldest originals in the background.
@@ -208,7 +209,6 @@ export async function saveConnectionConfig({ url, key, jsExecution, imageGenerat
     imageGeneration: Boolean(imageGeneration),
   });
   await persistConfig();
-  invalidateContext();
   emit(EVENTS.SESSION);
 }
 
@@ -218,7 +218,6 @@ export async function saveConnectionConfig({ url, key, jsExecution, imageGenerat
  */
 export function setActiveModel(model) {
   state.data.config.lastModel = model;
-  invalidateContext();
   emit(EVENTS.MODELS);
   return persistConfig();
 }

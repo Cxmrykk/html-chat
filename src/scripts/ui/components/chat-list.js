@@ -1,12 +1,12 @@
-import { $, $$ } from '../dom.js';
-import { state } from '../../store/state.js';
+import { $ } from '../dom.js';
+import { state, chatStatsOf } from '../../store/state.js';
 import { escapeHTML } from '../../core/format.js';
 import { pickBoolean } from '../../core/values.js';
 import { GLOBAL_SETTINGS } from '../../core/settings-schema.js';
 import { groupChatsByDate } from '../../core/chat-dates.js';
 import {
   chatName,
-  chatStats,
+  statsView,
   describeChatStats,
   describeChatStatsFully,
   chatPreview,
@@ -22,9 +22,10 @@ import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '..
  * A named chat reads its name. Any other reads its token count and how many
  * images it sends (`core/chat-summary.js`), e.g. "1.2k tokens + 5". The
  * tooltip always gives the counts in full and how the chat began. The counts
- * are cached, and refreshed in place whenever a chat's context changes
- * (`updateChatStats`), wherever they are shown. Whether generated images are
- * counted follows Send Generated Images.
+ * are kept on each chat (`chat.stats`) and only worked out again when that
+ * chat changes (`store/state.js`); they are refreshed in place wherever they
+ * are shown (`updateChatStats`). Whether generated images are counted follows
+ * Send Generated Images. A chat not counted yet reads "…" for a moment.
  *
  * With Chat Date Groups on, the chats sit under date headings (see
  * `core/chat-dates.js`). Each heading is a button that folds its group; a
@@ -33,18 +34,18 @@ import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '..
  */
 
 const ITEM_HINT = 'Export: Alt+Click · Copy transcript: Ctrl+Click';
+const PENDING_LABEL = '…';
 
-/** `{ label, detail }` for a chat's counts, cached until its context or Send Generated Images changes. */
-function summaryOf(chat) {
-  const generated = sendsGeneratedImages();
-  const cache = state.runtime.chatStats;
-  let entry = cache.get(chat.id);
-  if (!entry || entry.generated !== generated) {
-    const stats = chatStats(chat, { generated });
-    entry = { generated, label: describeChatStats(stats), detail: describeChatStatsFully(stats) };
-    cache.set(chat.id, entry);
-  }
-  return entry;
+/** `{ label, detail, preview }` for a chat, from its stored counts. */
+function summaryOf(chat, generated = sendsGeneratedImages()) {
+  const stats = chatStatsOf(chat);
+  if (!stats) return { label: PENDING_LABEL, detail: 'Counting tokens…', preview: '' };
+  const view = statsView(stats, { generated });
+  return {
+    label: describeChatStats(view),
+    detail: describeChatStatsFully(view),
+    preview: stats.preview || '',
+  };
 }
 
 /** A chat's counts, e.g. "1.2k tokens + 5". */
@@ -52,9 +53,15 @@ export function chatStatsLabel(chat) {
   return summaryOf(chat).label;
 }
 
+/** How a chat began, on one line. */
+export function chatPreviewOf(chat) {
+  const stats = chatStatsOf(chat);
+  return stats ? stats.preview || '' : chatPreview(chat);
+}
+
 /** What hovering a chat shows: its counts in full, how it began, and what clicks do. */
-function itemTooltip(chat) {
-  const lines = [summaryOf(chat).detail, chatPreview(chat)].filter(Boolean);
+function itemTooltip(summary) {
+  const lines = [summary.detail, summary.preview].filter(Boolean);
   return `${lines.join('\n')}\n\n${ITEM_HINT}`;
 }
 
@@ -74,21 +81,22 @@ function isGrouped() {
   return pickBoolean(true, state.data.config.chatDateGroups, GLOBAL_SETTINGS.chatDateGroups.default);
 }
 
-function chatItemHTML(chat) {
+function chatItemHTML(chat, generated) {
   const id = escapeHTML(chat.id);
   const name = chatName(chat);
+  const summary = summaryOf(chat, generated);
   const classes = ['chat-item'];
   if (chat.id === state.data.currentChatId) classes.push('active');
   if (name) classes.push('named');
 
   const label = name
     ? `<span class="chat-name">${escapeHTML(name)}</span>`
-    : `<span class="chat-stats" data-chat-stats="${id}">${escapeHTML(chatStatsLabel(chat))}</span>`;
+    : `<span class="chat-stats" data-chat-stats="${id}">${escapeHTML(summary.label)}</span>`;
 
   return `
     <div class="${classes.join(' ')}" data-id="${id}">
       <div class="chat-item-title" data-command="chat.open" data-chat-preview="${id}"
-           title="${escapeHTML(itemTooltip(chat))}">${label}</div>
+           title="${escapeHTML(itemTooltip(summary))}">${label}</div>
       ${chatActionsHTML(chat)}
     </div>`;
 }
@@ -105,7 +113,7 @@ function groupHeadingHTML(label, collapsed) {
     </button>`;
 }
 
-function groupedHTML(chats) {
+function groupedHTML(chats, item) {
   const collapsed = new Set(state.session.collapsedChatGroups || []);
 
   return groupChatsByDate(chats)
@@ -114,7 +122,7 @@ function groupedHTML(chats) {
       const shown = folded
         ? members.filter((chat) => chat.id === state.data.currentChatId)
         : members;
-      return groupHeadingHTML(label, folded) + shown.map(chatItemHTML).join('');
+      return groupHeadingHTML(label, folded) + shown.map(item).join('');
     })
     .join('');
 }
@@ -129,22 +137,34 @@ export function renderChatList() {
     return;
   }
 
-  list.innerHTML = isGrouped() ? groupedHTML(chats) : chats.map(chatItemHTML).join('');
+  const generated = sendsGeneratedImages();
+  const item = (chat) => chatItemHTML(chat, generated);
+  list.innerHTML = isGrouped() ? groupedHTML(chats, item) : chats.map(item).join('');
 }
 
-/** Bring every shown count and tooltip of one chat up to date, in place. */
+/**
+ * Bring every shown count and tooltip of one chat up to date, in place: in
+ * the sidebar, and on the chats page when it is open. Never searches the
+ * transcript.
+ */
 export function updateChatStats(id) {
   if (!id) return;
   const chat = state.data.chats.find((entry) => entry.id === id);
   if (!chat) return;
 
+  const scopes = [$('#chat-list')];
+  if (state.session.view === 'chats') scopes.push($('#chat-container'));
+
   const selector = CSS.escape(id);
-  const label = chatStatsLabel(chat);
-  for (const element of $$(`[data-chat-stats="${selector}"]`)) {
-    if (element.textContent !== label) element.textContent = label;
-  }
-  const tooltip = itemTooltip(chat);
-  for (const element of $$(`[data-chat-preview="${selector}"]`)) {
-    if (element.title !== tooltip) element.title = tooltip;
+  const summary = summaryOf(chat);
+  const tooltip = itemTooltip(summary);
+  for (const scope of scopes) {
+    if (!scope) continue;
+    for (const element of scope.querySelectorAll(`[data-chat-stats="${selector}"]`)) {
+      if (element.textContent !== summary.label) element.textContent = summary.label;
+    }
+    for (const element of scope.querySelectorAll(`[data-chat-preview="${selector}"]`)) {
+      if (element.title !== tooltip) element.title = tooltip;
+    }
   }
 }

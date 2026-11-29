@@ -11,9 +11,17 @@ import { formatShortCount, truncate } from './format.js';
  *
  * A named chat is one the user means to keep: Auto-Purge and Reset Chats
  * leave it alone (`core/chat-retention.js`).
+ *
+ * Counting means building the whole payload, so the counts are worked out
+ * once per change to the chat and kept on it as `chat.stats`
+ * (`computeChatStats`), stored with the chat. Both image counts are kept, so
+ * switching Send Generated Images needs no recount.
  */
 
 const PREVIEW_LENGTH = 120;
+
+/** Bumped whenever what `computeChatStats` stores changes; older stats are recounted. */
+export const STATS_VERSION = 1;
 
 /** The chat's name, or '' when it has none. */
 export function chatName(chat) {
@@ -21,31 +29,65 @@ export function chatName(chat) {
 }
 
 /**
- * `{ messages, tokens, images }` for a chat. `images` counts what a request
- * sends as image parts: every user image, each time a message carries it,
- * and with `generated` (Send Generated Images), every image the model made,
- * once each.
+ * Everything the chat lists show about a chat, in one pass:
+ *
+ *   { v, messages, tokens, userImages, generatedImages, preview }
+ *
+ * `userImages` counts every user image, each time a message carries it;
+ * `generatedImages` every image the model made, once each.
  */
-export function chatStats(chat, { generated = false } = {}) {
+export function computeChatStats(chat) {
   const messages = Array.isArray(chat?.messages) ? chat.messages : [];
   const chars = payloadChars(buildApiMessages(messages));
 
-  let images = 0;
+  let userImages = 0;
   const made = new Set();
-  for (const message of messages.filter(isSendable)) {
+  for (const message of messages) {
+    if (!isSendable(message)) continue;
     if (sendsImages(message)) {
-      images += attachmentsOf(message).length;
+      userImages += attachmentsOf(message).length;
       continue;
     }
-    if (!generated) continue;
     for (const attachment of imagesToSend(message, { generated: true })) made.add(attachment.hash);
   }
 
   return {
+    v: STATS_VERSION,
     messages: messages.length,
     tokens: Math.ceil(chars / CHARS_PER_TOKEN),
-    images: images + made.size,
+    userImages,
+    generatedImages: made.size,
+    preview: chatPreview(chat),
   };
+}
+
+/** Whether stored stats were made by this version of `computeChatStats`. */
+export function isCurrentStats(stats) {
+  return (
+    Boolean(stats) &&
+    typeof stats === 'object' &&
+    stats.v === STATS_VERSION &&
+    Number.isFinite(stats.tokens) &&
+    Number.isFinite(stats.messages)
+  );
+}
+
+/**
+ * `{ messages, tokens, images }` from stored stats. `images` counts what a
+ * request sends as image parts: every user image, and with `generated`
+ * (Send Generated Images), every image the model made, once each.
+ */
+export function statsView(stats, { generated = false } = {}) {
+  return {
+    messages: stats?.messages || 0,
+    tokens: stats?.tokens || 0,
+    images: (stats?.userImages || 0) + (generated ? stats?.generatedImages || 0 : 0),
+  };
+}
+
+/** `{ messages, tokens, images }` for a chat, counted now. */
+export function chatStats(chat, options = {}) {
+  return statsView(computeChatStats(chat), options);
 }
 
 /** One short line, e.g. "1.2k tokens + 5", or "Empty chat". */

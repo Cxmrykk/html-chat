@@ -4,6 +4,7 @@ import { escapeHTML } from '../../core/format.js';
 import { attachmentsOf } from '../../core/attachments.js';
 import { callAt } from '../../core/thinking.js';
 import { imageUrlFor, imageStatus, requestImage } from '../../services/images.js';
+import { rowAt } from '../rows.js';
 import {
   ICON_CHEVRON_DOWN,
   ICON_CHEVRON_UP,
@@ -33,7 +34,8 @@ import {
  * Which image is open is session state (`state.session.expandedImage`), not
  * markup: rows are redrawn all the time while a reply streams, so after any
  * render `syncExpandedImage` finds the image again, by position and hash, and
- * gives back the scroll it had.
+ * gives back the scroll it had. The figure shown open is kept track of, so
+ * nothing ever searches the transcript for it.
  *
  * While its message is being edited, a grid image carries a row of buttons
  * in its top-right corner: move earlier, move later, replace, remove. Under
@@ -43,6 +45,9 @@ import {
  */
 
 const NOT_STORED = 'Only a placeholder of this image is stored: restore the original first';
+
+/** The figure currently shown open, if any. */
+let openFigure = null;
 
 function sizeLabel(attachment) {
   return `${attachment.width}×${attachment.height}`;
@@ -173,7 +178,7 @@ function expandedFigure(container) {
   if (!wanted || state.session.view !== 'chat') return null;
   if (wanted.chatId !== state.data.currentChatId) return null;
 
-  const row = container.querySelector(`.msg[data-index="${wanted.index}"]`);
+  const row = rowAt(wanted.index, container);
   if (!row) return null;
   const grid = wanted.call
     ? row.querySelector(`.tool-call[data-call="${CSS.escape(wanted.call)}"] > .tool-call-images`)
@@ -199,20 +204,19 @@ function syncScrollbarInset(figure) {
 }
 
 /**
- * Show the open image as open, and every other as not. Idempotent and cheap:
- * called after any render that may have rebuilt a row. An image opened again
- * after a redraw gets back the scroll it had.
+ * Show the open image as open, and the one shown before as not. Idempotent
+ * and cheap: called after any render that may have rebuilt a row. An image
+ * opened again after a redraw gets back the scroll it had.
  */
 export function syncExpandedImage() {
   const container = $('#chat-container');
   if (!container) return;
 
   const target = expandedFigure(container);
-  for (const figure of container.querySelectorAll('.attachment.expanded')) {
-    if (figure !== target) figure.classList.remove('expanded');
-  }
-  for (const grid of container.querySelectorAll('.has-expanded')) {
-    if (!target || grid !== target.parentElement) grid.classList.remove('has-expanded');
+  if (openFigure && openFigure !== target) {
+    openFigure.classList.remove('expanded');
+    openFigure.parentElement?.classList.remove('has-expanded');
+    openFigure = null;
   }
   if (!target) return;
 
@@ -222,6 +226,7 @@ export function syncExpandedImage() {
     const viewer = target.querySelector('.attachment-viewer');
     if (viewer) viewer.scrollTop = state.session.expandedImage?.scrollTop || 0;
   }
+  openFigure = target;
   // Measured once open: only then can the square scroll at all.
   syncScrollbarInset(target);
 }
@@ -233,17 +238,20 @@ export function rememberExpandedScroll(viewer) {
 }
 
 /**
- * Redraw every shown image with this hash, after its original was found,
- * found missing, or restored. Only the image itself is replaced. An image a
- * tool call made is looked up on that call, and is never editable.
+ * Redraw every shown image with one of these hashes (one hash, or a list),
+ * after its original was found, found missing, or restored. Only the image
+ * itself is replaced. An image a tool call made is looked up on that call,
+ * and is never editable.
  */
-export function syncAttachmentImages(hash) {
+export function syncAttachmentImages(hashes) {
   const container = $('#chat-container');
   if (!container) return;
+  const wanted = new Set(typeof hashes === 'string' ? [hashes] : hashes);
+  if (!wanted.size) return;
   const messages = currentChat()?.messages || [];
-  const selector = `.attachment[data-hash="${CSS.escape(hash)}"]`;
 
-  for (const figure of container.querySelectorAll(selector)) {
+  for (const figure of container.querySelectorAll('.attachment')) {
+    if (!wanted.has(figure.dataset.hash)) continue;
     const row = figure.closest('.msg[data-index]');
     const index = Number.parseInt(row?.dataset.index, 10);
     const at = Number.parseInt(figure.dataset.attachment, 10);

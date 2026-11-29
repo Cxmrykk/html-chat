@@ -1,12 +1,5 @@
 import { EVENTS } from '../store/events.js';
-import {
-  state,
-  emit,
-  persistConfig,
-  persistChatIndex,
-  persistPrefs,
-  invalidateContext,
-} from '../store/state.js';
+import { state, emit, persistConfig, persistChatIndex, persistPrefs } from '../store/state.js';
 import * as chatsRepo from '../data/chats-repo.js';
 import { normalizeConfig } from '../data/config-repo.js';
 import { normalizeChat } from '../core/chats.js';
@@ -16,10 +9,10 @@ import { ensureActiveModel, refreshModels } from './models.js';
  * Import and export: one chat, every chat, or the settings.
  *
  * Chats are exported as an array of chat records (one record for a single
- * chat). Settings are exported as an object tagged with `SETTINGS_FORMAT`,
- * holding the config minus `PRIVATE_FIELDS`. An import reads any of them and
- * says which it found (`parseImport`); applying it is a separate step, so the
- * caller can ask first.
+ * chat), without the counts each keeps for the chat lists. Settings are
+ * exported as an object tagged with `SETTINGS_FORMAT`, holding the config
+ * minus `PRIVATE_FIELDS`. An import reads any of them and says which it found
+ * (`parseImport`); applying it is a separate step, so the caller can ask first.
  */
 
 const SETTINGS_FORMAT = 'html-chat-settings';
@@ -48,14 +41,20 @@ export function downloadJSON(filename, payload) {
  * Export
  * ------------------------------------------------------------------ */
 
+/** A chat as exported: its stored counts are a cache, worked out again on import. */
+function exportable(chat) {
+  const { stats: _stats, ...rest } = chat;
+  return rest;
+}
+
 export function exportAllChats() {
-  downloadJSON(`html-chat-export-${Date.now()}.json`, state.data.chats);
+  downloadJSON(`html-chat-export-${Date.now()}.json`, state.data.chats.map(exportable));
 }
 
 export function exportChat(id) {
   const chat = state.data.chats.find((entry) => entry.id === id);
   if (!chat) return;
-  downloadJSON(`chat-timestamp-${chat.id}.json`, [chat]);
+  downloadJSON(`chat-timestamp-${chat.id}.json`, [exportable(chat)]);
 }
 
 export function exportSettings() {
@@ -107,23 +106,25 @@ export function parseImport(rawJson) {
 /**
  * Add the chats of an import, skipping any whose id already exists. Resolves
  * with how many were added. An imported chat counts as just changed, so
- * Auto-Purge does not delete it straight away.
+ * Auto-Purge does not delete it straight away. Its counts are worked out
+ * once it is shown, never trusted from the file. Every new chat is saved in
+ * one transaction.
  */
 export async function addChats(imported) {
   const existingIds = new Set(state.data.chats.map((chat) => chat.id));
   const now = Date.now();
-  let added = 0;
+  const fresh = [];
 
   for (const entry of imported) {
     if (!entry || !entry.id || !entry.messages) continue;
     if (existingIds.has(entry.id)) continue;
     // Exports from before tool calling still carry `file` messages.
     const chat = normalizeChat(entry);
+    delete chat.stats;
     chat.updatedAt = now;
     state.data.chats.push(chat);
     existingIds.add(chat.id);
-    await chatsRepo.saveChat(chat);
-    added++;
+    fresh.push(chat);
   }
 
   state.data.chats.sort((a, b) => Number(b.id) - Number(a.id));
@@ -131,11 +132,12 @@ export async function addChats(imported) {
     state.data.currentChatId = state.data.chats[0].id;
   }
 
+  await chatsRepo.saveChats(fresh);
   await persistChatIndex();
   await persistPrefs();
   emit(EVENTS.CHATS);
   emit(EVENTS.MESSAGES);
-  return added;
+  return fresh.length;
 }
 
 /**
@@ -158,7 +160,6 @@ export async function applySettings(imported) {
   ensureActiveModel();
   await persistConfig();
 
-  invalidateContext();
   emit(EVENTS.SESSION);
   emit(EVENTS.MODELS);
   // Date groups, collapsing and the JavaScript banner may have changed.

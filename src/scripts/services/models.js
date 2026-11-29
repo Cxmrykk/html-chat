@@ -1,4 +1,4 @@
-import { state, setModelStatus, persistConfig, invalidateContext } from '../store/state.js';
+import { state, setModelStatus, persistConfig } from '../store/state.js';
 import { fetchModelCatalog } from './api/models.js';
 import { mergeModelLists, normalizeModelList, modelNamesFrom } from '../core/models.js';
 import {
@@ -130,8 +130,6 @@ export async function refreshModels() {
     config.modelCapabilities = catalog.capabilities;
     ensureActiveModel();
     await persistConfig();
-    // Whether tools ride along with a request may have changed.
-    invalidateContext();
   } catch (failure) {
     if (failure.name === 'AbortError') return;
     // The cached list stays: a server that is down is not a server with no models.

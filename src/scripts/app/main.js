@@ -1,4 +1,4 @@
-import { state, setSession } from '../store/state.js';
+import { state, setSession, flushPersistence } from '../store/state.js';
 import * as configRepo from '../data/config-repo.js';
 import * as chatsRepo from '../data/chats-repo.js';
 import * as prefsRepo from '../data/prefs-repo.js';
@@ -17,6 +17,16 @@ const PURGE_INTERVAL_MS = 60 * 60 * 1000;
 
 function purgeQuietly(options) {
   return purgeOldChats(options).catch((error) => console.error('Auto-Purge failed:', error));
+}
+
+/** Chats are saved a moment after they change; whatever is still waiting goes now. */
+function installPersistenceFlush() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPersistence();
+  });
+  window.addEventListener('pagehide', () => {
+    flushPersistence();
+  });
 }
 
 async function init() {
@@ -47,6 +57,7 @@ async function init() {
   hydrateConnectionForm();
   // The cached list (or legacy migration) may already point somewhere stale.
   ensureActiveModel();
+  installPersistenceFlush();
   installBindings();
   installEventHandlers();
   installShortcuts();

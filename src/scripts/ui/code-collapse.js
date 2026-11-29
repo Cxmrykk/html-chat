@@ -34,6 +34,11 @@ import { ICON_CHEVRON_DOWN } from './icons.js';
  * away with the code, so each collapsible `<pre>` is wrapped in a frame that
  * holds the overlay beside it. The overlay is pinned to the preview's bottom
  * edge, clear of its scrollbars, and fades out once the last line is in view.
+ *
+ * Setting blocks up never measures anything: `setupCollapsibleCode` hands back
+ * the blocks whose overlay needs placing, and `syncCodeOverlays` measures all
+ * of them before writing to any, so a page of blocks costs one layout, not
+ * one per block.
  */
 
 const FRAME_CLASS = 'code-collapse-frame';
@@ -91,43 +96,81 @@ function unwrap(pre) {
   pre.style.removeProperty('--preview-lines');
 }
 
+/** Whether `text`, without its trailing whitespace, has more than `threshold` lines. */
+function longerThan(text, threshold) {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1])) end--;
+  let lines = 1;
+  for (let at = text.indexOf('\n'); at !== -1 && at < end; at = text.indexOf('\n', at + 1)) {
+    if (++lines > threshold) return true;
+  }
+  return lines > threshold;
+}
+
+function setStyle(element, property, value) {
+  if (element.style[property] !== value) element.style[property] = value;
+}
+
 /**
- * Bring a block's overlay up to date: pinned inside its borders and clear of
- * its scrollbars, and faded out once the preview shows its last line.
+ * Bring the overlays of `pres` up to date: pinned inside each block's borders
+ * and clear of its scrollbars, and faded out once the preview shows its last
+ * line. Every block is measured first, then every overlay written.
  */
+export function syncCodeOverlays(pres) {
+  const plans = [];
+  for (const pre of pres || []) {
+    const overlay = overlayOf(pre);
+    if (!overlay) continue;
+    if (!pre.classList.contains('collapsed')) {
+      plans.push({ overlay, atEnd: false });
+      continue;
+    }
+    plans.push({
+      overlay,
+      atEnd: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 1,
+      left: pre.clientLeft,
+      // Border plus scrollbar on the right and at the bottom.
+      right: Math.max(0, pre.offsetWidth - pre.clientWidth - pre.clientLeft),
+      bottom: Math.max(0, pre.offsetHeight - pre.clientHeight - pre.clientTop),
+    });
+  }
+
+  for (const plan of plans) {
+    if (plan.overlay.classList.contains('at-end') !== plan.atEnd) {
+      plan.overlay.classList.toggle('at-end', plan.atEnd);
+    }
+    if (plan.left === undefined) continue;
+    setStyle(plan.overlay, 'left', `${plan.left}px`);
+    setStyle(plan.overlay, 'right', `${plan.right}px`);
+    setStyle(plan.overlay, 'bottom', `${plan.bottom}px`);
+  }
+}
+
+/** One block's overlay; see `syncCodeOverlays`. */
 export function syncCodeOverlay(pre) {
-  const overlay = overlayOf(pre);
-  if (!overlay) return;
-
-  const collapsed = pre.classList.contains('collapsed');
-  const atEnd = collapsed && pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 1;
-  overlay.classList.toggle('at-end', atEnd);
-  if (!collapsed) return;
-
-  // Border plus scrollbar on the right and at the bottom.
-  const right = pre.offsetWidth - pre.clientWidth - pre.clientLeft;
-  const bottom = pre.offsetHeight - pre.clientHeight - pre.clientTop;
-  overlay.style.left = `${pre.clientLeft}px`;
-  overlay.style.right = `${Math.max(0, right)}px`;
-  overlay.style.bottom = `${Math.max(0, bottom)}px`;
+  syncCodeOverlays([pre]);
 }
 
 /**
  * Mark every code block inside `element` longer than `threshold` lines as
  * collapsible. A block seen for the first time starts collapsed when
  * `autoCollapse` is on; one already marked keeps whatever the user made it,
- * until its node is recreated.
+ * until its node is recreated. Returns the blocks whose overlay needs placing
+ * (`syncCodeOverlays`): nothing is measured here.
  */
 export function setupCollapsibleCode(element, { autoCollapse, threshold, previewLines, showHint }) {
+  const pending = [];
   for (const pre of element.querySelectorAll('pre')) {
-    const lines = (pre.textContent || '').replace(/\s+$/, '').split('\n').length;
-    if (lines <= threshold) {
-      unwrap(pre);
+    if (!longerThan(pre.textContent || '', threshold)) {
+      if (pre.hasAttribute('data-collapsible') || frameOf(pre)) unwrap(pre);
       continue;
     }
 
-    pre.classList.add('collapsible-code');
-    pre.style.setProperty('--preview-lines', previewLines);
+    if (!pre.classList.contains('collapsible-code')) pre.classList.add('collapsible-code');
+    const lines = String(previewLines);
+    if (pre.style.getPropertyValue('--preview-lines') !== lines) {
+      pre.style.setProperty('--preview-lines', lines);
+    }
     if (!pre.hasAttribute('data-collapsible')) {
       pre.setAttribute('data-collapsible', 'true');
       if (autoCollapse) pre.classList.add('collapsed');
@@ -137,8 +180,9 @@ export function setupCollapsibleCode(element, { autoCollapse, threshold, preview
     if (showHint && !overlay.firstChild) overlay.innerHTML = ICON_CHEVRON_DOWN;
     else if (!showHint && overlay.firstChild) overlay.innerHTML = '';
 
-    syncCodeOverlay(pre);
+    pending.push(pre);
   }
+  return pending;
 }
 
 /* ------------------------------------------------------------------ *
@@ -163,11 +207,12 @@ function visibleArea(scroller) {
 }
 
 /**
- * Keep the browser's scroll anchoring off until the frames after a toggle
+ * Keep the browser's scroll anchoring off until the frames after a change
  * have been laid out: it would otherwise apply a correction of its own after
- * this one, and the code would drift by a few pixels.
+ * ours, and the content would drift by a few pixels. Shared by everything
+ * that keeps the transcript still by hand (`ui/views/chat-view.js`).
  */
-function holdScrollAnchoring(scroller) {
+export function holdScrollAnchoring(scroller) {
   if (!scroller) return;
   anchoringHolds++;
   scroller.style.overflowAnchor = 'none';
@@ -340,6 +385,7 @@ export function restoreCodeCollapseState(element, saved) {
     byText.get(entry.text).push(entry);
   }
 
+  const touched = [];
   for (const pre of element.querySelectorAll('pre[data-collapsible]')) {
     const queue = byText.get(pre.textContent || '');
     if (!queue || !queue.length) continue;
@@ -353,6 +399,7 @@ export function restoreCodeCollapseState(element, saved) {
     }
     pre.scrollTop = entry.collapsed ? entry.scrollTop : 0;
     pre.scrollLeft = entry.scrollLeft || 0;
-    syncCodeOverlay(pre);
+    touched.push(pre);
   }
+  syncCodeOverlays(touched);
 }

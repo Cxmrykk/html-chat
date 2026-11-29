@@ -18,10 +18,14 @@ import { attachmentsOf, attachmentNote } from '../../core/attachments.js';
 import {
   renderMarkdown,
   renderMarkdownBlocks,
-  enhance,
+  enhanceContent,
+  cachedEnhancement,
+  syncCodeOverlays,
   codeCollapseState,
   restoreCodeCollapseState,
+  ENHANCED_ATTR,
 } from '../markdown.js';
+import { rowAt } from '../rows.js';
 import { attachmentsHTML, attachmentItemHTML } from './attachments.js';
 import {
   ICON_COPY,
@@ -43,7 +47,17 @@ import {
   ICON_ALERT,
 } from '../icons.js';
 
-/** A single message row: its markup and its in-place updates. */
+/**
+ * A single message row: its markup and its in-place updates.
+ *
+ * A row's content is put in already typeset when it was typeset before
+ * (`cachedEnhancement`); otherwise it goes in as plain HTML, and the HTML it
+ * was built from is kept with the row (`bindRow`) until it is typeset, so the
+ * result can be remembered for next time.
+ */
+
+/** row -> the HTML its content was built from, until it is typeset. */
+const rawOfRow = new WeakMap();
 
 /**
  * Whether the turn that made this message (a thinking box or a preamble) is
@@ -184,6 +198,20 @@ function elapsedHTML(seconds) {
 function bodyHTML(message) {
   if (isThinking(message)) return thinkingBodyHTML(message);
   return renderMarkdownBlocks(message?.content || '');
+}
+
+/**
+ * The content node of a row: `{ html, raw }`. Already typeset when this body
+ * was typeset before (`raw` is then undefined); otherwise plain, with `raw`
+ * the HTML it holds.
+ */
+function contentHTML(message) {
+  const raw = bodyHTML(message);
+  const enhanced = cachedEnhancement(raw);
+  if (enhanced !== undefined) {
+    return { html: `<div class="msg-content" ${ENHANCED_ATTR}>${enhanced}</div>`, raw: undefined };
+  }
+  return { html: `<div class="msg-content">${raw}</div>`, raw };
 }
 
 /* ------------------------------------------------------------------ *
@@ -357,7 +385,7 @@ function thinkingLabelHTML(message) {
  * Without anything it is a plain header with nothing to open. Its buttons
  * appear once it holds something and its turn is over.
  */
-function thinkingHTML(message, index) {
+function thinkingMarkup(message, index) {
   const expandable = isCollapsible(message);
   const collapsed = isCollapsed(message);
   const showBody = expandable && !collapsed;
@@ -383,12 +411,17 @@ function thinkingHTML(message, index) {
   if (collapsed) classes.push('collapsed');
   if (!showBody) classes.push('headline-only');
 
-  return `
+  const body = showBody ? contentHTML(message) : null;
+
+  return {
+    html: `
     <div class="${classes.join(' ')}" data-index="${index}">
       ${actions}
       ${meta}
-      ${showBody ? `<div class="msg-content">${bodyHTML(message)}</div>` : ''}
-    </div>`;
+      ${body ? body.html : ''}
+    </div>`,
+    raw: body?.raw,
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -401,56 +434,120 @@ function thinkingHTML(message, index) {
  * thinking box's (retry, copy, fork, delete; no edit), and like a thinking
  * box's they appear once its turn is over.
  */
-function preambleHTML(message, index) {
+function preambleMarkup(message, index) {
   const actions = isActive(message) ? '' : actionsBarHTML(message, false);
-  return `
+  const body = contentHTML(message);
+  return {
+    html: `
     <div class="msg thinking preamble" data-index="${index}">
       ${actions}
       <div class="msg-meta"><span>Assistant</span></div>
-      <div class="msg-content">${bodyHTML(message)}</div>
-    </div>`;
+      ${body.html}
+    </div>`,
+    raw: body.raw,
+  };
 }
 
 /* ------------------------------------------------------------------ *
  * Public API
  * ------------------------------------------------------------------ */
 
-export function messageHTML(message, index, { editing = false } = {}) {
-  if (isThinking(message)) return thinkingHTML(message, index);
-  if (isPreamble(message)) return preambleHTML(message, index);
+/**
+ * A row's markup, `{ html, raw }`. Put the html in the document, then hand
+ * the row and `raw` to `bindRow`, so typesetting it can be remembered.
+ */
+export function messageMarkup(message, index, { editing = false } = {}) {
+  if (isThinking(message)) return thinkingMarkup(message, index);
+  if (isPreamble(message)) return preambleMarkup(message, index);
 
-  return `
+  const body = contentHTML(message);
+  return {
+    html: `
     <div class="msg ${escapeHTML(message.role)}${editing ? ' editing' : ''}" data-index="${index}">
       ${actionsBarHTML(message, editing)}
       <div class="msg-meta">
         ${roleSelectHTML(message)}
       </div>
-      <div class="msg-content">${bodyHTML(message)}</div>
+      ${body.html}
       ${attachmentsHTML(message, { editing })}
-    </div>`;
+    </div>`,
+    raw: body.raw,
+  };
+}
+
+export function messageHTML(message, index, options) {
+  return messageMarkup(message, index, options).html;
+}
+
+/** Remember what a freshly inserted row's content was built from. */
+export function bindRow(row, raw) {
+  if (row && typeof raw === 'string') rawOfRow.set(row, raw);
+}
+
+/** Whether a row's math and code are done (or it has no content to do). */
+export function isRowEnhanced(row) {
+  const content = row?.querySelector(':scope > .msg-content');
+  return !content || content.hasAttribute(ENHANCED_ATTR);
+}
+
+/**
+ * Typeset a row and set up its code blocks. Returns the blocks whose overlay
+ * needs placing (`syncCodeOverlays`), so several rows can be measured at once.
+ */
+export function enhanceRow(row) {
+  const content = row?.querySelector(':scope > .msg-content');
+  if (!content) return [];
+  const raw = content.hasAttribute(ENHANCED_ATTR) ? undefined : rawOfRow.get(row);
+  rawOfRow.delete(row);
+  return enhanceContent(content, raw);
+}
+
+function elementFrom(html) {
+  const template = document.createElement('template');
+  template.innerHTML = html.trim();
+  return template.content.firstElementChild;
 }
 
 export function mountMessage(container, message, index, options) {
-  const template = document.createElement('template');
-  template.innerHTML = messageHTML(message, index, options).trim();
-  const element = template.content.firstElementChild;
+  const { html, raw } = messageMarkup(message, index, options);
+  const element = elementFrom(html);
   container.appendChild(element);
-  enhance(element);
+  bindRow(element, raw);
+  syncCodeOverlays(enhanceRow(element));
   return element;
 }
 
 /** Whether a message currently has a row in the transcript. */
 export function hasMessageElement(index) {
-  return Boolean(document.querySelector(`.msg[data-index="${index}"]`));
+  return Boolean(rowAt(index));
 }
 
-/** Swap a message's content only, for streaming updates. */
+/**
+ * Swap a message's content only, for streaming updates. A partial update
+ * (`final: false`) is not typeset; the final one is.
+ */
 export function updateMessageContent(index, message, { final = true } = {}) {
-  const element = document.querySelector(`.msg[data-index="${index}"] > .msg-content`);
-  if (!element) return null;
-  element.innerHTML = bodyHTML(message);
-  if (final) enhance(element);
-  return element;
+  const content = rowAt(index)?.querySelector(':scope > .msg-content');
+  if (!content) return null;
+
+  const raw = bodyHTML(message);
+  if (!final) {
+    content.removeAttribute(ENHANCED_ATTR);
+    content.innerHTML = raw;
+    return content;
+  }
+
+  const enhanced = cachedEnhancement(raw);
+  if (enhanced !== undefined) {
+    content.innerHTML = enhanced;
+    content.setAttribute(ENHANCED_ATTR, '');
+    syncCodeOverlays(enhanceContent(content));
+  } else {
+    content.removeAttribute(ENHANCED_ATTR);
+    content.innerHTML = raw;
+    syncCodeOverlays(enhanceContent(content, raw));
+  }
+  return content;
 }
 
 /**
@@ -459,16 +556,16 @@ export function updateMessageContent(index, message, { final = true } = {}) {
  * starting or ending an edit leaves the transcript looking exactly as it was.
  */
 export function replaceMessage(message, index, options) {
-  const existing = document.querySelector(`.msg[data-index="${index}"]`);
+  const existing = rowAt(index);
   if (!existing) return null;
 
   const codeState = codeCollapseState(existing);
 
-  const template = document.createElement('template');
-  template.innerHTML = messageHTML(message, index, options).trim();
-  existing.replaceWith(template.content.firstElementChild);
-  const newElement = document.querySelector(`.msg[data-index="${index}"]`);
-  enhance(newElement);
-  restoreCodeCollapseState(newElement, codeState);
-  return newElement;
+  const { html, raw } = messageMarkup(message, index, options);
+  const element = elementFrom(html);
+  existing.replaceWith(element);
+  bindRow(element, raw);
+  syncCodeOverlays(enhanceRow(element));
+  restoreCodeCollapseState(element, codeState);
+  return element;
 }

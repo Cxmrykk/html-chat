@@ -59,6 +59,29 @@ export async function get(key) {
   });
 }
 
+/**
+ * Several records in one transaction, in the order of `keys`. A missing
+ * record comes back as undefined.
+ */
+export async function getMany(keys) {
+  if (!keys.length) return [];
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE_NAME, 'readonly');
+    const store = transaction.objectStore(STORE_NAME);
+    const results = new Array(keys.length);
+    keys.forEach((key, i) => {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        results[i] = request.result;
+      };
+    });
+    transaction.oncomplete = () => resolve(results);
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
 export async function set(key, value) {
   return withStore('readwrite', (store) => {
     store.put(value, key);
@@ -75,6 +98,14 @@ export async function setMany(entries) {
 export async function remove(key) {
   return withStore('readwrite', (store) => {
     store.delete(key);
+  });
+}
+
+/** Delete several records in one transaction. */
+export async function removeMany(keys) {
+  if (!keys.length) return undefined;
+  return withStore('readwrite', (store) => {
+    for (const key of keys) store.delete(key);
   });
 }
 

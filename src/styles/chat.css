@@ -13,12 +13,28 @@
   margin-bottom: 15px;
 }
 
+/*
+ * `contain: strict` makes the transcript a box of its own: whatever happens
+ * outside it (typing or pasting into the composer, a resize of the sidebar)
+ * never lays the transcript out again. Its size comes from the frame alone,
+ * as it already did.
+ */
 #chat-container {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding: 15px;
+  contain: strict;
+}
+
+/*
+ * Rows off screen are neither laid out nor painted until they come near it.
+ * A row seen once remembers its size; one never seen counts as 160px tall.
+ */
+#chat-container > .msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
 }
 
 .chat-placeholder {
@@ -701,24 +717,24 @@
   padding: 2px 0;
 }
 
-body.ctrl-down pre,
-body.ctrl-down code,
-body.ctrl-down .katex,
-body.ctrl-down #model-select {
+/*
+ * While Ctrl (or Cmd) is held, what a Ctrl+Click would copy or open shows it.
+ * Only the element under the mouse carries `ctrl-target` (`app/events.js`),
+ * so pressing the key never restyles the rest of the transcript.
+ */
+pre.ctrl-target,
+code.ctrl-target,
+.katex.ctrl-target,
+#model-select.ctrl-target {
   cursor: pointer !important;
-}
-
-body.ctrl-down pre:hover,
-body.ctrl-down code:hover,
-body.ctrl-down .katex:hover,
-body.ctrl-down #model-select:hover {
   background: var(--bg-soft-hover);
 }
 
-body.ctrl-down .msg-content pre[class*='language-']:hover {
+.msg-content pre.ctrl-target,
+.msg-content pre[class*='language-'].ctrl-target {
   background: var(--bg-soft-hover);
 }
 
-body.ctrl-down pre:hover code {
+.msg-content pre.ctrl-target code {
   background: transparent;
 }
