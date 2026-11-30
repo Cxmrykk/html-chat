@@ -18,11 +18,10 @@ import { REASONING_FIELDS, isReasoningField } from './reasoning.js';
  * Their global value is the default for every model; a model may override it
  * (see `core/model-params.js`).
  *
- * Which models are image models (Identify Image Models), which of them the
- * image tools may use (Toggle Image Models), and which models the filter
- * names (Filter Models), are not entries here: they are lists picked on their
- * own settings pages (`config.imageModels`, `config.imageToolExcluded`,
- * `config.modelFilterList`).
+ * Which models are image or video models (Identify Image / Video Models),
+ * which of them the tools may use (Toggle Image / Video Models), and which
+ * models the filter names (Filter Models), are not entries here: they are
+ * lists picked on their own settings pages.
  */
 
 /** How an image is scaled down to a pixel budget (`services/image-scaling.js`). */
@@ -38,6 +37,14 @@ export const SCALING_METHODS = [
 export const MODEL_FILTER_MODES = [
   { value: 'blacklist', label: 'Blacklist (hide listed)' },
   { value: 'whitelist', label: 'Whitelist (show only listed)' },
+];
+
+/** How an image a video starts from is fitted to the video's size (`services/video-generation.js`). */
+export const VIDEO_REFERENCE_FITS = [
+  { value: 'cover', label: 'Fill (scale and crop)' },
+  { value: 'contain', label: 'Fit (scale and letterbox)' },
+  { value: 'stretch', label: 'Stretch' },
+  { value: 'off', label: 'Off (send as it is)' },
 ];
 
 /** Display helpers shared by several entries. */
@@ -73,6 +80,13 @@ const showPurgeDays = (value, entry) => {
   const days = pickNumber(Number(entry.default), value);
   return days > 0 ? `${days} day${days === 1 ? '' : 's'}` : 'Off';
 };
+
+const showPurgeSize = (value, entry) => {
+  const mb = pickNumber(Number(entry.default), value);
+  return mb > 0 ? `${mb} MB` : 'Off';
+};
+
+const showSeconds = (value, entry) => `${Math.max(1, pickNumber(Number(entry.default), value))}s`;
 
 const showPercent = (value, entry) => `${Math.max(0, pickNumber(Number(entry.default), value))}%`;
 
@@ -209,7 +223,8 @@ export const GLOBAL_SETTINGS = {
     default: 'true',
     tooltip:
       'When fetching models, also ask LiteLLM (/model/info) and Ollama (/api/show) what each model supports: tools, thinking and its levels, vision, context length. ' +
-      'Off reads /models alone. A model reported without tool support is not offered tools. Image models are never detected: identify them under Image Generation.',
+      'Off reads /models alone. A model reported without tool support is not offered tools, and one reported without vision is never sent images. ' +
+      'Image and video models are never detected: identify them under Image Generation and Video Generation.',
     display: showOnOff,
   },
   modelFilterMode: {
@@ -277,8 +292,9 @@ export const GLOBAL_SETTINGS = {
     type: 'boolean',
     default: 'false',
     tooltip:
-      'Send the images the image tools made back to the model, in a user message right after the tool results, so it can check them and adjust. ' +
-      'Off, a tool result carries only the images’ ids and sizes. The image count beside each chat follows this. Click to switch.',
+      'Send the images the image tools made (and video frames, when attached) back to the model, in a user message right after the tool results, so it can check them and adjust. ' +
+      'Off, a tool result carries only the images’ ids and sizes. The model must accept images: one that does not ends the turn with an error. ' +
+      'The image count beside each chat follows this. Click to switch.',
     display: showOnOff,
   },
   editMaxPixels: {
@@ -319,6 +335,75 @@ export const GLOBAL_SETTINGS = {
       'How many more pixels (width × height), in percent of the requested size, a generated image may have and still be auto-cropped. 5 allows up to 5% more.',
     display: showPercent,
   },
+  videoCacheMB: {
+    label: 'Video Cache (MB)',
+    category: 'Video Generation',
+    type: 'number',
+    default: '700',
+    tooltip:
+      'How much browser storage generated videos may use so they survive a reload, separately from the image cache. The oldest are removed first once it is full. ' +
+      '0 keeps videos in memory only. Chats only ever store a thumbnail of the first frame.',
+    display: showCacheSize,
+  },
+  videoPollSeconds: {
+    label: 'Video Poll Interval',
+    category: 'Video Generation',
+    type: 'number',
+    default: '5',
+    tooltip:
+      'How often, in seconds, a video job is asked how far along it is. Video generation takes minutes; a job cut off by a reload is picked up again on the next load.',
+    display: showSeconds,
+  },
+  videoReferenceFit: {
+    label: 'Auto-Scale Reference Image',
+    category: 'Video Generation',
+    type: 'select',
+    options: VIDEO_REFERENCE_FITS,
+    default: 'cover',
+    tooltip:
+      'Video models want an image a video starts from at exactly the video’s size. When generate_video names an image and a size, scale it to that size first: ' +
+      'fill it (cropping what overflows), fit it inside (letterboxing), or stretch it. Off sends it as it is. Only the copy sent is scaled.',
+    display: showOption,
+  },
+  autoTrimVideo: {
+    label: 'Auto-Trim Generated Videos',
+    category: 'Video Generation',
+    type: 'boolean',
+    default: 'true',
+    tooltip:
+      'When a video tool asks for a length and the video model returns a slightly longer video, trim it to the requested length. ' +
+      'Trimming is lossless: playback, the shown length and the last frame end there, and the file itself is kept whole (a download is the full file). ' +
+      'A video longer than Auto-Trim Tolerance allows, or shorter, is left as it is. Either way the model is told. Click to switch.',
+    display: showOnOff,
+  },
+  autoTrimTolerance: {
+    label: 'Auto-Trim Tolerance (%)',
+    category: 'Video Generation',
+    type: 'number',
+    default: '10',
+    tooltip:
+      'How much longer, in percent of the requested length, a generated video may be and still be auto-trimmed. 10 allows up to 10% longer.',
+    display: showPercent,
+  },
+  videoFirstFrame: {
+    label: 'Attach First Frame',
+    category: 'Video Generation',
+    type: 'boolean',
+    default: 'false',
+    tooltip:
+      'Attach each video’s first frame as an image beside it, so it can be edited or sent back like any generated image. ' +
+      'Frames are extracted from the stored video, so switching this updates the open chat at once, without running anything again. Click to switch.',
+    display: showOnOff,
+  },
+  videoLastFrame: {
+    label: 'Attach Last Frame',
+    category: 'Video Generation',
+    type: 'boolean',
+    default: 'false',
+    tooltip:
+      'Attach each video’s last frame (where it was trimmed, if it was) as an image beside it, as Attach First Frame does. Click to switch.',
+    display: showOnOff,
+  },
   autoPurgeDays: {
     label: 'Auto-Purge Days',
     category: 'Chats',
@@ -326,8 +411,19 @@ export const GLOBAL_SETTINGS = {
     default: '0',
     tooltip:
       'Delete chats that have not changed for more than this many days, on load and every hour. Named chats and the open chat are never deleted. ' +
-      '0 turns Auto-Purge off.',
+      '0 turns this off. Works alongside Auto-Purge Size.',
     display: showPurgeDays,
+  },
+  autoPurgeMaxMB: {
+    label: 'Auto-Purge Size (MB)',
+    category: 'Chats',
+    type: 'number',
+    default: '100',
+    tooltip:
+      'When all chats together hold more than this, delete the chats unchanged for longest until they fit, on load, after each reply and every hour. ' +
+      'A chat’s size is estimated from its text (4 characters per token) and the image and video placeholders it stores. ' +
+      'Named chats and the open chat are never deleted, though they count. 0 turns this off. Works alongside Auto-Purge Days.',
+    display: showPurgeSize,
   },
   chatDateGroups: {
     label: 'Chat Date Groups',
@@ -336,6 +432,25 @@ export const GLOBAL_SETTINGS = {
     default: 'true',
     tooltip:
       'Group the chat list in the sidebar under collapsible date headings by when each chat was created: Today, Yesterday, each other day of the last 30 (e.g. Nov 24), then Older.',
+    display: showOnOff,
+  },
+  showCountsWhileEditing: {
+    label: 'Counts While Editing',
+    category: 'UI & Display',
+    type: 'boolean',
+    default: 'true',
+    tooltip:
+      'While you change what a named chat would send (typing, editing a message, adding images), show its token and image count in the sidebar instead of its name. ' +
+      'Its name comes back once you open another chat or send a message. Click to switch.',
+    display: showOnOff,
+  },
+  showGenerationSpeed: {
+    label: 'Generation Speed',
+    category: 'UI & Display',
+    type: 'boolean',
+    default: 'true',
+    tooltip:
+      'While the model writes text (its reasoning, its answer, or a tool call), show how fast beside the chat in the sidebar, in estimated tokens per second, updated every 3 seconds. Click to switch.',
     display: showOnOff,
   },
   collapseThinking: {

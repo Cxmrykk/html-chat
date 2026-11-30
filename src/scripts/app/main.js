@@ -5,6 +5,8 @@ import * as prefsRepo from '../data/prefs-repo.js';
 import { purgeRetiredData } from '../data/retired-repo.js';
 import { ensureActiveModel, refreshModels } from '../services/models.js';
 import { purgeOldChats } from '../services/conversation.js';
+import { syncVideoFrames } from '../services/video-frames.js';
+import { recoverVideoJobs } from '../services/tools/videos.js';
 import { installBindings, renderAll } from '../ui/bindings.js';
 import { hydrateConnectionForm } from '../ui/components/connection-form.js';
 import { installEventHandlers } from './events.js';
@@ -66,6 +68,9 @@ async function init() {
   refreshModels();
   // Not awaited: nothing reads the retired records, they only take up space.
   purgeRetiredData().catch((error) => console.error('Could not remove retired data:', error));
+  // Not awaited: the open chat's video frames, and videos a reload cut off.
+  syncVideoFrames().catch((error) => console.error('Could not extract video frames:', error));
+  recoverVideoJobs().catch((error) => console.error('Could not recover video jobs:', error));
   setInterval(() => purgeQuietly(), PURGE_INTERVAL_MS);
 }
 

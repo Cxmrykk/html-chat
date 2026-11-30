@@ -13,17 +13,19 @@ import * as settings from '../services/settings.js';
 import * as transfer from '../services/transfer.js';
 import * as models from '../services/models.js';
 import * as images from '../services/images.js';
+import * as videos from '../services/videos.js';
+import { syncVideoFrames } from '../services/video-frames.js';
 import { pickJSONText, pickFiles, downloadBlob } from '../services/file-io.js';
 import { copyImageBlob } from '../services/clipboard.js';
 import { isRetryable, isCollapsed, messageMarkdown } from '../ui/components/message.js';
 import { setSettingsEditorValue } from '../ui/components/input-area.js';
 import { hydrateConnectionForm } from '../ui/components/connection-form.js';
 import { syncExpandedImage } from '../ui/components/attachments.js';
-import { scrollToMessage, positionAtEnd } from '../ui/views/chat-view.js';
+import { scrollToMessage, positionAtEnd, keepStill } from '../ui/views/chat-view.js';
 import { rowAt } from '../ui/rows.js';
 import { sourceBlocks } from '../ui/markdown.js';
 import { isSendable, isEditable, isThinking, isPreamble } from '../core/roles.js';
-import { attachmentsOf } from '../core/attachments.js';
+import { attachmentsOf, isVideo } from '../core/attachments.js';
 import { callAt } from '../core/thinking.js';
 import { isPerModel } from '../core/settings-schema.js';
 import { chatTimestamp } from '../core/chat-dates.js';
@@ -45,7 +47,17 @@ import { ICON_CHECK } from '../ui/icons.js';
  */
 
 /** The pages of the settings view (`ui/views/settings-view.js`). */
-const SETTINGS_PAGES = ['main', 'imageModels', 'imageToolModels', 'modelFilter'];
+const SETTINGS_PAGES = [
+  'main',
+  'imageModels',
+  'imageToolModels',
+  'videoModels',
+  'videoToolModels',
+  'modelFilter',
+];
+
+/** The settings Auto-Purge goes by: changing them may delete chats at once. */
+const PURGE_KEYS = ['autoPurgeDays', 'autoPurgeMaxMB'];
 
 /** How long a message found by a search stays highlighted after opening its chat. */
 const REVEAL_MS = 600;
@@ -91,6 +103,36 @@ function hasUnsavedSetting() {
   if (!key) return false;
   const loaded = settings.readEditorValue(key, settingScope(key));
   return (draft ?? loaded) !== loaded;
+}
+
+/** The current values of the Auto-Purge settings, to put back if the user backs out. */
+function purgeValues() {
+  return Object.fromEntries(PURGE_KEYS.map((key) => [key, state.data.config[key]]));
+}
+
+/* ---- Counts in place of a named chat's name ---- */
+
+/**
+ * The user did something to the open chat that changes what it would send:
+ * a named chat shows its counts instead of its name (Counts While Editing)
+ * until another chat is opened or a message is sent. Every chat's shown
+ * counts follow too.
+ */
+function revealStats() {
+  const id = state.data.currentChatId;
+  if (!id) return;
+  if (chatName(currentChat()) && state.session.revealStatsChatId !== id) {
+    setSession({ revealStatsChatId: id }, { silent: true });
+  }
+  emit(EVENTS.CONTEXT, { chatId: id });
+}
+
+/** Back to showing a named chat's name. */
+function concealStats() {
+  const id = state.session.revealStatsChatId;
+  if (id === null) return;
+  setSession({ revealStatsChatId: null }, { silent: true });
+  emit(EVENTS.CONTEXT, { chatId: id });
 }
 
 /** The session fields of an edit's selected blocks, cleared. */
@@ -238,6 +280,21 @@ function setPendingAttachments(list) {
   emit(EVENTS.COMPOSER);
 }
 
+/* ---- Keeping a clicked header still ---- */
+
+/** The header of a tool call, as it is on screen now. */
+function callHeaderOf(index, call) {
+  return (
+    rowAt(index)?.querySelector(`.tool-call[data-call="${CSS.escape(call)}"] > .tool-call-header`) ||
+    null
+  );
+}
+
+/** A part of a row (its header, its attachments header), as it is on screen now. */
+function rowPartOf(index, selector) {
+  return rowAt(index)?.querySelector(`:scope > ${selector}`) || null;
+}
+
 /**
  * Before a request built from `messages` goes out: if any image in them is
  * only a placeholder, say so, and let the user back out to restore it.
@@ -299,7 +356,7 @@ function confirmSettingsImport(imported) {
     transfer.importedCodeExecution(imported) && !state.data.config.jsExecution;
   return confirm(
     'Replace your current settings with the ones in this file?\n\n' +
-      'Per-model overrides, identified image models and the model filter are replaced too. ' +
+      'Per-model overrides, identified image and video models and the model filter are replaced too. ' +
       'Your API key is kept unless the file holds one, and your chats are not changed.' +
       (enablesCode
         ? '\n\nThis file turns Code Execution ON: the model will be able to run JavaScript in this page.'
@@ -308,23 +365,25 @@ function confirmSettingsImport(imported) {
 }
 
 /**
- * After Auto-Purge Days changed: if chats would be deleted now, ask first.
- * Cancelling puts back `previous`, the value it had before. Resolves with
- * whether the new value stands.
+ * After an Auto-Purge setting changed: if chats would be deleted now, ask
+ * first. Cancelling puts back `previous` (`{ key: value }`, what each had
+ * before). Resolves with whether the new values stand.
  */
 async function guardPurge(previous) {
   const doomed = conversation.purgeCandidates();
   if (!doomed.length) return true;
 
-  const days = conversation.purgeDays();
   const proceed = confirm(
-    `Auto-Purge is now ${days} day(s): ${doomed.length} chat(s) unchanged for longer than that ` +
-      'will be deleted now, and others as they reach that age. Named chats and the open chat are kept.\n\n' +
-      'Delete them now? Cancel keeps them and restores the previous Auto-Purge value.',
+    `Auto-Purge now deletes ${conversation.purgeRulesText()}. ` +
+      `${doomed.length} chat(s) will be deleted now, and others later by the same rules. ` +
+      'Named chats and the open chat are kept.\n\n' +
+      'Delete them now? Cancel keeps them and restores the previous Auto-Purge values.',
   );
   if (!proceed) {
-    const restored = previous === undefined || previous === null ? '' : String(previous);
-    await settings.saveSetting('autoPurgeDays', restored);
+    for (const [key, value] of Object.entries(previous)) {
+      const restored = value === undefined || value === null ? '' : String(value);
+      await settings.saveSetting(key, restored);
+    }
     return false;
   }
   await conversation.removeChats(doomed.map((chat) => chat.id));
@@ -359,7 +418,7 @@ async function importFile(expect = null) {
 
   if (parsed.kind === 'settings') {
     if (!confirmSettingsImport(parsed.settings)) return;
-    const previousPurge = state.data.config.autoPurgeDays;
+    const previousPurge = purgeValues();
     try {
       setSession(
         { activeSettingKey: null, settingsDraft: null, settingsModel: null },
@@ -380,6 +439,32 @@ async function importFile(expect = null) {
     alert(`Successfully imported ${added} new chat(s).`);
   } catch (error) {
     alert(`Failed to import chats: ${error.message}`);
+  }
+}
+
+/** The restore button of an opened video placeholder: only its original restores it. */
+async function restoreVideo(target) {
+  if (videos.videoUrlFor(target.hash)) return;
+  const files = await pickFiles({ multiple: true, accept: 'video/*' });
+  if (!files.length) return;
+
+  const targets = files.length > 1 ? videos.placeholderVideoHashes() : [target.hash];
+  const { matches, unmatched } = await videos.matchVideoFiles(files, targets);
+  if (!matches.size) {
+    alert(
+      files.length > 1
+        ? 'None of the selected videos is the original of a placeholder, so nothing was replaced.'
+        : `"${files[0].name}" is not the original of this video: its contents differ, so nothing was replaced.`,
+    );
+    return;
+  }
+  videos.restoreVideos(matches);
+  syncVideoFrames();
+  if (unmatched.length) {
+    alert(
+      `Restored ${matches.size} video(s). ${unmatched.length} of the selected videos ` +
+        'matched no placeholder and were ignored.',
+    );
   }
 }
 
@@ -410,6 +495,7 @@ export const commands = {
   'chat.new': async ({ event } = {}) => {
     if (event?.altKey) return importFile(null);
     stopEditing();
+    concealStats();
     showTranscript({}, { silent: true });
     await conversation.createChat();
     collapseSidebarOnMobile();
@@ -438,6 +524,7 @@ export const commands = {
     const fromSearch = state.session.view === 'chats';
     const at = Number.parseInt(key, 10);
     stopEditing();
+    if (id !== state.data.currentChatId) concealStats();
 
     // Already on screen: nothing to rebuild, only the place opening it puts you.
     if (state.session.view === 'chat' && id === state.data.currentChatId && !state.session.editingThinking) {
@@ -471,6 +558,11 @@ export const commands = {
     else collapsed.add(key);
     setSession({ collapsedChatGroups: [...collapsed] }, { silent: true });
     emit(EVENTS.CHATS);
+  },
+
+  /** The composer changed, or anything else that changes the open chat's counts. */
+  'chat.revealStats': () => {
+    revealStats();
   },
 
   'chat.copyTranscript': ({ id, element }) => {
@@ -529,7 +621,10 @@ export const commands = {
     if (!chat) return;
     const name = chatName(chat);
     if (name && !confirm(`Delete "${name}"? This cannot be undone.`)) return;
-    if (id === state.data.currentChatId) stopEditing();
+    if (id === state.data.currentChatId) {
+      stopEditing();
+      concealStats();
+    }
     const leaving = state.session.view === 'settings';
     if (leaving) showTranscript({}, { silent: true });
     await conversation.removeChat(id);
@@ -567,7 +662,10 @@ export const commands = {
     if (!confirm(question)) return;
 
     if (state.runtime.generation.active) conversation.abortGeneration();
-    if (removable.some((chat) => chat.id === state.data.currentChatId)) stopEditing();
+    if (removable.some((chat) => chat.id === state.data.currentChatId)) {
+      stopEditing();
+      concealStats();
+    }
     await conversation.removeChats(removable.map((chat) => chat.id));
   },
 
@@ -602,6 +700,8 @@ export const commands = {
     }
 
     input.value = '';
+    // Submitting a message is what puts a named chat's name back.
+    concealStats();
     setPendingAttachments([]);
     try {
       await conversation.sendMessage({ text, attachments: pending, skipApi });
@@ -642,9 +742,11 @@ export const commands = {
     const index = state.session.editingMessageIndex;
     if (index !== null) {
       await conversation.addAttachments(index, records);
+      revealStats();
       return;
     }
     setPendingAttachments([...(state.session.pendingAttachments || []), ...records]);
+    revealStats();
   },
 
   'attachments.removePending': ({ key }) => {
@@ -652,6 +754,7 @@ export const commands = {
     const list = state.session.pendingAttachments || [];
     if (!Number.isInteger(at) || !list[at]) return;
     setPendingAttachments(list.filter((_, i) => i !== at));
+    revealStats();
   },
 
   /**
@@ -697,22 +800,27 @@ export const commands = {
     syncExpandedImage();
   },
 
-  /** Save an image's original as a file. A placeholder has none to save. */
+  /** Save an image's (or video's) original as a file. A placeholder has none to save. */
   'attachments.download': async ({ index, attachment: at, call }) => {
     const target = attachmentAt(index, at, call);
     if (!target) return;
-    const blob = await images.originalBlob(target.hash);
+    const video = isVideo(target);
+    const blob = video
+      ? await videos.originalVideoBlob(target.hash)
+      : await images.originalBlob(target.hash);
     if (!blob) {
-      alert('Only a placeholder of this image is stored: restore the original first.');
+      alert(
+        `Only a placeholder of this ${video ? 'video' : 'image'} is stored: restore the original first.`,
+      );
       return;
     }
     downloadBlob(blob, target.name);
   },
 
-  /** Copy an image's original to the clipboard, as PNG. */
+  /** Copy an image's original to the clipboard, as PNG. Videos cannot be copied. */
   'attachments.copy': async ({ index, attachment: at, call, element }) => {
     const target = attachmentAt(index, at, call);
-    if (!target) return;
+    if (!target || isVideo(target)) return;
     try {
       await copyImageBlob(images.originalBlob(target.hash));
     } catch (error) {
@@ -726,6 +834,7 @@ export const commands = {
   'attachments.remove': async ({ index, attachment }) => {
     if (!isEditedAttachment(index, attachment)) return;
     await conversation.removeAttachment(index, attachment);
+    revealStats();
   },
 
   /**
@@ -737,6 +846,7 @@ export const commands = {
     if (step !== -1 && step !== 1) return;
     if (!isEditedAttachment(index, at)) return;
     await conversation.moveAttachment(index, at, at + step);
+    revealStats();
   },
 
   /**
@@ -765,6 +875,7 @@ export const commands = {
     const current = attachmentAt(index, at);
     if (!current || current.hash !== target.hash) return;
     await conversation.replaceAttachment(index, at, record);
+    revealStats();
   },
 
   /**
@@ -779,10 +890,16 @@ export const commands = {
    *     not, the user is warned, and may use it anyway: the attachment then
    *     becomes that image, for good. A generated image is never swapped for
    *     another: only its original restores it.
+   *   - A video is only ever restored by its original.
    */
   'attachments.restore': async ({ index, attachment: at, call }) => {
     const target = attachmentAt(index, at, call);
-    if (!target || images.imageUrlFor(target.hash)) return;
+    if (!target) return;
+    if (isVideo(target)) {
+      await restoreVideo(target);
+      return;
+    }
+    if (images.imageUrlFor(target.hash)) return;
 
     const files = await pickFiles({ multiple: true, accept: 'image/*' });
     if (!files.length) return;
@@ -810,7 +927,7 @@ export const commands = {
       return;
     }
 
-    if (call) {
+    if (call || target.frame) {
       alert(`"${file.name}" is not the original of this image: its contents differ, so nothing was replaced.`);
       return;
     }
@@ -875,6 +992,7 @@ export const commands = {
     // highlighted across the transcript while a block is being picked.
     window.getSelection()?.removeAllRanges();
     emit(EVENTS.MESSAGE, { index, anchored: true });
+    revealStats();
 
     const input = $('#chat-input');
     if (input) input.value = '';
@@ -980,6 +1098,7 @@ export const commands = {
     if (next !== content) await conversation.updateMessage(index, { content: next });
 
     stopEditing();
+    revealStats();
     return true;
   },
 
@@ -995,28 +1114,41 @@ export const commands = {
     input.style.overflowX = wrapped ? 'hidden' : 'auto';
   },
 
-  /** Expand or collapse a thinking message. */
+  /** Expand or collapse a thinking message, its header staying where it is on screen. */
   'message.toggleCollapsed': async ({ index }) => {
     const message = currentChat()?.messages[index];
     if (!message) return;
-    await conversation.setCollapsed(index, !isCollapsed(message));
+    await keepStill(
+      () => rowPartOf(index, '.msg-meta'),
+      () => conversation.setCollapsed(index, !isCollapsed(message)),
+    );
   },
 
-  /** Expand or collapse one call inside a thinking message, even while it streams in. */
+  /**
+   * Expand or collapse one call inside a thinking message, even while it
+   * streams in. The call's header stays exactly where it is on screen.
+   */
   'message.toggleCall': async ({ index, call }) => {
     if (!Number.isInteger(index) || !call) return;
-    await conversation.toggleCallCollapsed(index, call);
+    await keepStill(
+      () => callHeaderOf(index, call),
+      () => conversation.toggleCallCollapsed(index, call),
+    );
   },
 
-  /** Open or close a message's attachments. */
+  /** Open or close a message's attachments, their header staying where it is. */
   'message.toggleAttachments': async ({ index }) => {
     const message = currentChat()?.messages[index];
     if (!message) return;
-    await conversation.setAttachmentsOpen(index, message.attachmentsOpen !== true);
+    await keepStill(
+      () => rowPartOf(index, '.attachments > .attachments-header'),
+      () => conversation.setAttachmentsOpen(index, message.attachmentsOpen !== true),
+    );
   },
 
   'message.fork': async ({ index }) => {
     stopEditing();
+    concealStats();
     showTranscript({}, { silent: true });
     await conversation.forkChat(index);
     emit(EVENTS.SESSION);
@@ -1039,6 +1171,7 @@ export const commands = {
       // A user message replaces itself and everything after it.
       await conversation.truncateMessages(index);
       if (input) input.value = '';
+      concealStats();
       try {
         await conversation.sendMessage({ text, attachments });
       } catch (error) {
@@ -1069,10 +1202,12 @@ export const commands = {
       setSession({ editingMessageIndex: state.session.editingMessageIndex - 1 }, { silent: true });
     }
     await conversation.deleteMessage(index);
+    revealStats();
   },
 
   'message.setRole': async ({ index, element }) => {
     await conversation.updateMessage(index, { role: element.value });
+    revealStats();
   },
 
   /* ---- settings ---- */
@@ -1083,6 +1218,7 @@ export const commands = {
       key: $('#cfg-key').value.trim(),
       jsExecution: $('#cfg-js-exec').checked,
       imageGeneration: $('#cfg-image-gen')?.checked ?? false,
+      videoGeneration: $('#cfg-video-gen')?.checked ?? false,
     });
     await models.refreshModels();
   },
@@ -1109,14 +1245,15 @@ export const commands = {
 
   /**
    * Show a page of the settings view (`key`): 'main', or one of the model
-   * pickers. Toggle Image Models has nothing to show until an image model is
-   * identified. A setting open in the editor is closed (after asking, if it
-   * holds an unsaved change).
+   * pickers. Toggle Image (or Video) Models has nothing to show until such a
+   * model is identified. A setting open in the editor is closed (after
+   * asking, if it holds an unsaved change).
    */
   'settings.openPage': ({ key }) => {
     const page = SETTINGS_PAGES.includes(key) ? key : 'main';
     if (page === state.session.settingsPage) return;
     if (page === 'imageToolModels' && !models.imageModels().length) return;
+    if (page === 'videoToolModels' && !models.videoModels().length) return;
     if (hasUnsavedSetting() && !confirm('Discard your unsaved change to this setting?')) return;
     setSession({ settingsPage: page, activeSettingKey: null, settingsDraft: null });
   },
@@ -1131,6 +1268,18 @@ export const commands = {
   'settings.toggleImageToolModel': async ({ key }) => {
     if (!key) return;
     await settings.toggleImageToolModel(key);
+  },
+
+  /** Mark a model (`key`) as a video model, or unmark it: Identify Video Models. */
+  'settings.toggleVideoModel': async ({ key }) => {
+    if (!key) return;
+    await settings.toggleVideoModel(key);
+  },
+
+  /** Let the video tools use a video model (`key`), or stop them: Toggle Video Models. */
+  'settings.toggleVideoToolModel': async ({ key }) => {
+    if (!key) return;
+    await settings.toggleVideoToolModel(key);
   },
 
   /** Put a model (`key`) on the model filter's list, or take it off: Filter Models. */
@@ -1196,14 +1345,16 @@ export const commands = {
     const value = $('#settings-input')?.value ?? '';
     await settings.saveSetting(activeSettingKey, value, settingScope(activeSettingKey));
     setSession({ activeSettingKey: null, settingsDraft: null });
-    if (activeSettingKey === 'autoPurgeDays') await guardPurge(previous);
+    if (PURGE_KEYS.includes(activeSettingKey)) await guardPurge({ [activeSettingKey]: previous });
   },
 
   'settings.reset': async () => {
     const { activeSettingKey } = state.session;
     if (!activeSettingKey) return;
+    const previous = state.data.config[activeSettingKey];
     await settings.resetSetting(activeSettingKey, settingScope(activeSettingKey));
     setSession({ activeSettingKey: null, settingsDraft: null });
+    if (PURGE_KEYS.includes(activeSettingKey)) await guardPurge({ [activeSettingKey]: previous });
   },
 
   'settings.cancel': () => {
@@ -1218,10 +1369,12 @@ export const commands = {
     const model = state.session.settingsModel;
     const question = model
       ? `Remove every LLM Behavior override for "${model}"? It will use the defaults again. Other settings are not changed.`
-      : 'Reset ALL Advanced parameters to default? Per-model overrides, the identified image models and the model filter list are kept.';
+      : 'Reset ALL Advanced parameters to default? Per-model overrides, the identified image and video models and the model filter list are kept.';
     if (!confirm(question)) return;
+    const previous = purgeValues();
     await settings.resetAllSettings(model);
     setSession({ activeSettingKey: null, settingsDraft: null });
+    if (!model) await guardPurge(previous);
   },
 
   /**

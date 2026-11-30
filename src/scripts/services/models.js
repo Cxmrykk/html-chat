@@ -13,7 +13,8 @@ import { GLOBAL_SETTINGS, optionValue } from '../core/settings-schema.js';
 
 /**
  * Every model there is to pick from: the last list the server gave us and
- * the manual extras, whatever they can do. What Identify Image Models lists.
+ * the manual extras, whatever they can do. What Identify Image / Video
+ * Models list.
  */
 export function listedModels() {
   const { models, extraModels } = state.data.config;
@@ -25,19 +26,29 @@ export function imageModels() {
   return modelNamesFrom(state.data.config.imageModels);
 }
 
-/**
- * The image models the image tools may use: every image model, except those
- * switched off under Toggle Image Models.
- */
+/** The image models the image tools may use. */
 export function imageToolModels() {
   const excluded = new Set(modelNamesFrom(state.data.config.imageToolExcluded));
   return imageModels().filter((id) => !excluded.has(id));
 }
 
-/**
- * The model filter: `{ mode, list }`. A blacklist hides the models it lists
- * from the dropdown; a whitelist offers only them.
- */
+/** The video models: identified by hand under Identify Video Models, never detected. */
+export function videoModels() {
+  return modelNamesFrom(state.data.config.videoModels);
+}
+
+/** The video models the video tools may use. */
+export function videoToolModels() {
+  const excluded = new Set(modelNamesFrom(state.data.config.videoToolExcluded));
+  return videoModels().filter((id) => !excluded.has(id));
+}
+
+/** Whether `id` is identified as an image or video model: used only by the tools. */
+export function isMediaModel(id) {
+  return Boolean(id) && (imageModels().includes(id) || videoModels().includes(id));
+}
+
+/** The model filter: `{ mode, list }`. */
 export function modelFilter() {
   const config = state.data.config;
   return {
@@ -54,17 +65,16 @@ export function passesModelFilter(id, filter = modelFilter()) {
 
 /**
  * The text models the dropdown could offer before the filter: the last list
- * the server gave us, minus models it says cannot chat (embedding models),
- * plus manual extras. Image models are never offered: they are only used by
- * the image tools. What Filter Models lists.
+ * the server gave us, minus models it says cannot chat and every identified
+ * image or video model, plus manual extras. What Filter Models lists.
  */
 export function filterableModels() {
   const { models, extraModels, modelCapabilities } = state.data.config;
-  const isImage = new Set(imageModels());
+  const media = new Set([...imageModels(), ...videoModels()]);
   const chatModels = normalizeModelList(models).filter(
-    (id) => modelCapabilities?.[id]?.chat !== false && !isImage.has(id),
+    (id) => modelCapabilities?.[id]?.chat !== false && !media.has(id),
   );
-  const extras = normalizeModelList(extraModels).filter((id) => !isImage.has(id));
+  const extras = normalizeModelList(extraModels).filter((id) => !media.has(id));
   return mergeModelLists(chatModels, extras);
 }
 
@@ -74,17 +84,14 @@ export function availableModels() {
   return filterableModels().filter((id) => passesModelFilter(id, filter));
 }
 
-/** What the endpoint reported about a model; all unknown if it said nothing. */
 export function capabilitiesFor(model = state.data.config.lastModel) {
   return normalizeCapabilities(state.data.config.modelCapabilities?.[model]);
 }
 
-/** The reasoning-effort choices for a model: reported by the endpoint, or the user's list. */
 export function reasoningChoicesFor(model = state.data.config.lastModel) {
   return reasoningChoices(capabilitiesFor(model), state.data.config.availableReasoningLevels);
 }
 
-/** The `reasoning_effort` a request to `model` carries, or null for none. */
 export function reasoningEffortFor(model = state.data.config.lastModel) {
   const config = state.data.config;
   return reasoningEffortToSend(
@@ -95,13 +102,19 @@ export function reasoningEffortFor(model = state.data.config.lastModel) {
 }
 
 /**
- * Point `lastModel` at something that exists. An empty list changes nothing:
- * a failed first fetch must not forget the user's choice.
+ * Point `lastModel` at something that exists. An empty list changes nothing,
+ * so a failed first fetch does not forget the user's choice, unless that
+ * choice is an image or video model, which is never a chat model.
  */
 export function ensureActiveModel() {
   const models = availableModels();
   const config = state.data.config;
-  if (!models.length || models.includes(config.lastModel)) return false;
+  if (models.includes(config.lastModel)) return false;
+  if (!models.length) {
+    if (!isMediaModel(config.lastModel)) return false;
+    config.lastModel = '';
+    return true;
+  }
   config.lastModel = models[0];
   return true;
 }
@@ -110,7 +123,6 @@ export async function refreshModels() {
   const config = state.data.config;
   if (!config.url?.trim()) return;
 
-  // A newer refresh (the URL just changed, say) supersedes one in flight.
   state.runtime.modelsAbort?.abort();
   const controller = new AbortController();
   state.runtime.modelsAbort = controller;
@@ -132,7 +144,6 @@ export async function refreshModels() {
     await persistConfig();
   } catch (failure) {
     if (failure.name === 'AbortError') return;
-    // The cached list stays: a server that is down is not a server with no models.
     error = failure.message;
   } finally {
     if (state.runtime.modelsAbort === controller) {

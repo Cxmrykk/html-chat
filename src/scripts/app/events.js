@@ -3,6 +3,7 @@ import { runCommand } from './commands.js';
 import { EVENTS } from '../store/events.js';
 import { state, emit, setSession, persistPrefs } from '../store/state.js';
 import { rememberExpandedScroll } from '../ui/components/attachments.js';
+import { trimScrollSlack } from '../ui/views/chat-view.js';
 import {
   toggleCodeBlock,
   syncCodeOverlay,
@@ -64,15 +65,20 @@ function installCommandDelegation() {
   });
 
   document.addEventListener('click', (event) => {
+    // The click that ends a press that already ran its command, wherever it
+    // lands: the row under the cursor may have changed since the press.
+    if (performance.now() - pressedAt < PRESS_CLICK_MS) {
+      const pressTarget = event.target.closest('[data-command]');
+      if (!pressTarget || PRESS_COMMANDS.has(pressTarget.dataset.command)) {
+        pressedAt = -Infinity;
+        return;
+      }
+    }
     const target = event.target.closest('[data-command]');
     if (!target) return;
     // A form control inside a command element (the role select in an open
     // thinking header) must not trigger it.
     if (event.target.matches('input, textarea, select')) return;
-    if (PRESS_COMMANDS.has(target.dataset.command) && performance.now() - pressedAt < PRESS_CLICK_MS) {
-      pressedAt = -Infinity;
-      return;
-    }
     runCommand(target.dataset.command, contextFor(target, event));
   });
 
@@ -175,8 +181,10 @@ function installCodeCollapseDelegation() {
 
 /**
  * `scroll` does not bubble, so it is caught on the way down. It keeps a code
- * preview's fade in step with how far it is scrolled, and remembers how far
- * the opened image is scrolled, so a redraw can give it back.
+ * preview's fade in step with how far it is scrolled, remembers how far the
+ * opened image is scrolled, so a redraw can give it back, and lets go of
+ * any slack the transcript was given to keep a header still once it is out
+ * of view (`ui/views/chat-view.js`).
  */
 function installScrollTracking() {
   document.addEventListener(
@@ -184,8 +192,29 @@ function installScrollTracking() {
     (event) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      if (target.matches('pre.collapsible-code')) syncCodeOverlay(target);
+      if (target.id === 'chat-container') trimScrollSlack();
+      else if (target.matches('pre.collapsible-code')) syncCodeOverlay(target);
       else if (target.matches('.attachment-viewer')) rememberExpandedScroll(target);
+    },
+    { capture: true, passive: true },
+  );
+}
+
+/**
+ * A trimmed video (`data-trim-end`, Auto-Trim) stops where it was trimmed,
+ * whether or not the browser honours the media fragment in its URL.
+ * `timeupdate` does not bubble, so it is caught on the way down.
+ */
+function installVideoTrim() {
+  document.addEventListener(
+    'timeupdate',
+    (event) => {
+      const video = event.target;
+      if (!(video instanceof HTMLVideoElement)) return;
+      const end = Number(video.dataset.trimEnd);
+      if (!(end > 0) || video.currentTime < end) return;
+      video.pause();
+      video.currentTime = end;
     },
     { capture: true, passive: true },
   );
@@ -387,6 +416,20 @@ function installEditorBindings() {
     observer.observe(input);
   }
 
+  // Typing changes what the open chat would send: its counts follow, and a
+  // named chat shows them instead of its name (Counts While Editing).
+  const chatInput = $('#chat-input');
+  if (chatInput) {
+    let frame = 0;
+    chatInput.addEventListener('input', () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        runCommand('chat.revealStats');
+      });
+    });
+  }
+
   const settingsInput = $('#settings-input');
   if (settingsInput) {
     settingsInput.addEventListener('input', (event) => {
@@ -412,6 +455,7 @@ export function installEventHandlers() {
   installEditSelection();
   installCodeCollapseDelegation();
   installScrollTracking();
+  installVideoTrim();
   installCopyAffordances();
   installAttachmentInput();
   installModifierTracking();

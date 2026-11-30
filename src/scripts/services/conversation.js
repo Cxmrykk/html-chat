@@ -6,6 +6,7 @@ import {
   currentChat,
   setGeneration,
   invalidateContext,
+  ensureChatStats,
   persistChat,
   persistCurrentChat,
   persistPrefs,
@@ -14,12 +15,16 @@ import * as chatsRepo from '../data/chats-repo.js';
 import { requestCompletion } from './api/completions.js';
 import { toolSchemasFor, runToolCall, offersImageTools } from './tools/index.js';
 import { wireImages, sendsGeneratedImages } from './images.js';
-import { passesModelFilter } from './models.js';
+import { passesModelFilter, capabilitiesFor, isMediaModel } from './models.js';
+import { sampleSpeed, stopSpeed } from './speed.js';
+import { syncVideoFrames } from './video-frames.js';
+import { videoJobState } from './video-generation.js';
 import { buildApiMessages } from '../core/tool-calls.js';
 import { normalizeRoundReasoning } from '../core/reasoning.js';
 import { normalizeChat } from '../core/chats.js';
-import { chatsToPurge } from '../core/chat-retention.js';
+import { chatsToPurge, chatsToPurgeBySize } from '../core/chat-retention.js';
 import { computeChatStats } from '../core/chat-summary.js';
+import { capabilitySourceLabel } from '../core/capabilities.js';
 import {
   attachmentsOf,
   normalizeAttachment,
@@ -40,13 +45,19 @@ import { pickInteger, pickBoolean, pickNumber } from '../core/values.js';
 
 /**
  * Chat lifecycle and the send / tool-call loop. The chat always talks to a
- * text model; image models are reached only through the image tools.
+ * text model; image and video models are reached only through their tools.
  *
  * Opening, creating and deleting chats render first and save afterwards, so
  * the screen never waits on storage.
  */
 
 const IDLE = { active: false, phase: 'idle', tool: null, loop: 0, maxLoops: 0 };
+
+const MB = 1024 * 1024;
+
+function syncFramesQuietly(chatId) {
+  syncVideoFrames(chatId).catch((error) => console.error('Could not extract video frames:', error));
+}
 
 /* ------------------------------------------------------------------ *
  * Chat CRUD
@@ -65,11 +76,15 @@ export async function createChat() {
   return id;
 }
 
-/** Opening a chat changes nothing in it, so its counts stand. */
+/**
+ * Opening a chat changes nothing in it, so its counts stand. Its videos'
+ * frames are brought in line with the settings, now that it is on screen.
+ */
 export async function openChat(id) {
   state.data.currentChatId = id;
   emit(EVENTS.CHATS);
   emit(EVENTS.MESSAGES);
+  syncFramesQuietly(id);
   await persistPrefs();
 }
 
@@ -84,6 +99,7 @@ export async function removeChats(ids) {
   const removed = before - state.data.chats.length;
   if (!removed) return 0;
 
+  for (const id of doomed) stopSpeed(id);
   const reopened = doomed.has(state.data.currentChatId);
   if (reopened) {
     state.data.currentChatId = state.data.chats.length ? state.data.chats[0].id : null;
@@ -135,6 +151,7 @@ export async function forkChat(messageIndex) {
 
   emit(EVENTS.CHATS);
   emit(EVENTS.MESSAGES);
+  syncFramesQuietly(id);
   await persistCurrentChat();
   await persistPrefs();
 }
@@ -151,18 +168,57 @@ export function purgeDays() {
   );
 }
 
-/** The chats Auto-Purge would delete now. The open chat is kept unless `keepCurrent` is off. */
+/** The Auto-Purge Size setting, in bytes; 0 is off. */
+export function purgeMaxBytes() {
+  return (
+    Math.max(
+      0,
+      pickNumber(0, state.data.config.autoPurgeMaxMB, GLOBAL_SETTINGS.autoPurgeMaxMB.default),
+    ) * MB
+  );
+}
+
+/** What Auto-Purge deletes, in words, for a confirmation. */
+export function purgeRulesText() {
+  const parts = [];
+  const days = purgeDays();
+  const mb = purgeMaxBytes() / MB;
+  if (days > 0) parts.push(`chats unchanged for more than ${days} day(s)`);
+  if (mb > 0) parts.push(`the oldest chats while all chats hold more than ${mb} MB`);
+  return parts.join(', and ') || 'nothing';
+}
+
+function chatBytes(chat) {
+  return ensureChatStats(chat)?.bytes || 0;
+}
+
+/**
+ * The chats Auto-Purge would delete now: those too old (the open chat kept
+ * unless `keepCurrent` is off), then, of what is left, the oldest while the
+ * chats are too large (the open chat always kept).
+ */
 export function purgeCandidates({ keepCurrent = true } = {}) {
   const current = state.data.currentChatId;
-  return chatsToPurge(state.data.chats, purgeDays(), {
+  const byAge = chatsToPurge(state.data.chats, purgeDays(), {
     keep: keepCurrent && current ? [current] : [],
   });
+  const aged = new Set(byAge);
+  const bySize = chatsToPurgeBySize(
+    state.data.chats.filter((chat) => !aged.has(chat)),
+    purgeMaxBytes(),
+    { keep: current ? [current] : [], sizeOf: chatBytes },
+  );
+  return [...byAge, ...bySize];
 }
 
 /** Delete what Auto-Purge would. Resolves with how many were deleted. */
 export async function purgeOldChats(options) {
   const doomed = purgeCandidates(options);
   return doomed.length ? removeChats(doomed.map((chat) => chat.id)) : 0;
+}
+
+function purgeAfterTurn() {
+  purgeOldChats().catch((error) => console.error('Auto-Purge failed:', error));
 }
 
 /* ------------------------------------------------------------------ *
@@ -325,47 +381,27 @@ export async function setAttachmentsOpen(index, open) {
  * one round per request, each holding the reasoning streamed during it and
  * the calls themselves with their results. A thinking message is mounted the
  * moment the first request goes out, and its header counts how long the user
- * has been waiting until the model starts writing. The moment the first word
- * of text arrives, the count stops and the header settles on how long it
- * took: nothing counts while text is being written. A retried turn resumes
- * the thinking message the transcript ends with: new rounds follow the old
- * ones, and its clock continues from where it stopped.
+ * has been waiting until the model starts writing. A retried turn resumes
+ * the thinking message the transcript ends with.
  *
  * Text in a round cannot be told apart from the answer until the round either
- * calls a tool or ends. It is shown as an assistant message straight away,
- * because the answer is the common case. If calls follow, the text stays
- * where it is and becomes the round's preamble (shown like part of the
- * model's work), and only then do the calls start a new thinking message
- * after it, with a clock of its own from zero. Later rounds go into that
- * message, and a preamble of theirs starts the next one. Text that arrives
- * after a round's calls stays with them, in the round.
+ * calls a tool or ends. It is shown as an assistant message straight away;
+ * if calls follow, it becomes the round's preamble and the calls start a new
+ * thinking message after it. Text after a round's calls stays in the round.
  *
- * A thinking message that never received anything — no reasoning, text or
- * calls — only timed the wait, and is removed when the answer starts or the
- * turn ends. So its buttons, which act on what the model produced, only ever
- * appear on a box with something in it. Every box and preamble the turn makes
- * is marked `active` until the turn ends, which keeps their buttons hidden.
+ * A thinking message that never received anything is removed when the answer
+ * starts or the turn ends. Every box and preamble the turn makes is marked
+ * `active` until the turn ends, which keeps their buttons hidden.
  *
  * When the turn ends, the answer that closes it is given copies of every
- * image the turn's calls made, as its attachments, opened: the thinking box
- * that holds the calls starts collapsed, so this is where the images show.
+ * image and video the turn's calls made, opened.
  *
- * When a round's request settles, the reasoning the provider may need back —
- * signed thinking blocks, or the raw reasoning field — is attached to the
- * round, tagged with the model that wrote it. Whether it is ever sent is
- * decided by `core/tool-calls.js`.
+ * While text streams in, how fast it arrives is measured (`services/speed.js`)
+ * and shown beside the chat in the sidebar.
  *
  * Messages are held by reference and their index is looked up when emitting,
- * so deleting or truncating mid-stream cannot redirect writes into whichever
- * message inherits the old index; a removed message simply stops repainting.
- * If the user deletes the thinking message mid-turn, the next calls get a
- * fresh one rather than vanishing.
- *
- * Renders read the message back out of the store by index, so a chat the user
- * has since navigated away from must stay silent: otherwise every delta
- * repaints whichever message happens to share that index in the chat now on
- * screen. Returning to the chat re-renders it in full anyway. Its counts in
- * the chat lists are kept current wherever it is.
+ * so deleting or truncating mid-stream cannot redirect writes. A chat the
+ * user has navigated away from stays silent.
  */
 function createTurn(chat, chatId, { resume = null } = {}) {
   const isVisible = () => chatId === state.data.currentChatId;
@@ -389,13 +425,8 @@ function createTurn(chat, chatId, { resume = null } = {}) {
   let round = null;
   let assistant = null;
   let replying = false;
-  /** The model this round's request went to, and the reasoning it may need back. */
   let roundModel = '';
   let replay = null;
-  /**
-   * The reasoning this round showed before its text became a preamble. It
-   * stays in the box it is in; only reasoning after it is shown again.
-   */
   let shownThought = '';
 
   const repaint = (message, streaming) => {
@@ -438,22 +469,12 @@ function createTurn(chat, chatId, { resume = null } = {}) {
     work.seconds = (Date.now() - startedAt) / 1000;
   };
 
-  /**
-   * Give the current round a mounted home again. The box the turn removed
-   * itself is reused (it holds only this round); one the user deleted is not,
-   * and the round starts a fresh one.
-   */
   const reclaimWork = () => {
     if (!detached) work = freshWork([round]);
     else owned.add(work);
     detached = false;
   };
 
-  /**
-   * Fold the latest calls into the current round. Positions are stable while
-   * a round streams, so each call keeps its status and open/closed state as
-   * its name and arguments grow. Returns whether anything changed.
-   */
   const mergeCalls = (toolCalls) => {
     let changed = false;
     toolCalls.forEach((incoming, i) => {
@@ -489,19 +510,11 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       text = thought.startsWith(shownThought) ? thought.slice(shownThought.length).trim() : thought;
     }
     if (!text || round.thinking === text) return;
-    // Going from empty to something turns a plain header into an expandable
-    // box, so the whole row is re-rendered; after that only the body changes.
     const wasCollapsible = isCollapsible(work);
     round.thinking = text;
     repaint(work, wasCollapsible);
   };
 
-  /**
-   * The round's text turned out to come before its calls. It stays where it
-   * is, now the round's preamble, and the calls start a new thinking message
-   * after it with a clock of its own. What the round reasoned before the text
-   * stays in the box it is in.
-   */
   const startAfterPreamble = (toolCalls) => {
     stampWait();
     assistant.preamble = true;
@@ -527,7 +540,6 @@ function createTurn(chat, chatId, { resume = null } = {}) {
     if (!content) return;
 
     if (round.calls.length) {
-      // The preamble of these calls grew: it is still this round's text.
       if (assistant) {
         if (assistant.content !== content) {
           assistant.content = content;
@@ -535,7 +547,6 @@ function createTurn(chat, chatId, { resume = null } = {}) {
         }
         return;
       }
-      // Text after this round's calls belongs with them.
       if (round.text !== content) {
         const wasCollapsible = isCollapsible(work);
         round.text = content;
@@ -546,13 +557,11 @@ function createTurn(chat, chatId, { resume = null } = {}) {
     }
 
     if (!assistant) {
-      // The first word of a reply ends the wait.
       stampWait();
       assistant = { role: 'assistant', content };
 
       const index = chat.messages.indexOf(work);
       if (index !== -1 && !hasOutput(work)) {
-        // The box only timed the wait; the answer takes its place.
         chat.messages.splice(index, 1);
         detached = true;
         owned.delete(work);
@@ -561,8 +570,6 @@ function createTurn(chat, chatId, { resume = null } = {}) {
         return;
       }
 
-      // Its header stops counting now, not when the request ends: nothing
-      // counts while the text is being written.
       if (index !== -1) repaint(work, false);
       append(assistant);
       return;
@@ -597,14 +604,6 @@ function createTurn(chat, chatId, { resume = null } = {}) {
     repaint(work, false);
   };
 
-  /**
-   * The answer that closes the turn — the latest assistant message after the
-   * latest user message that is not a preamble — given copies of the images
-   * the turn's calls made before it, after any it already has, and opened so
-   * they show. Resolves with the answer if it changed, else null. A turn that
-   * ended without an answer (stopped, failed) has nothing to give them to:
-   * its images stay with its calls.
-   */
   const attachTurnImages = () => {
     for (let i = chat.messages.length - 1; i >= 0; i--) {
       const message = chat.messages[i];
@@ -626,18 +625,12 @@ function createTurn(chat, chatId, { resume = null } = {}) {
   };
 
   return {
-    /**
-     * Start a round: the thinking message is mounted (or resumed) and a new
-     * round opened in it. `model` is where the round's request is going.
-     */
     startRound(model = '') {
       if (!isMounted(work)) {
         work = freshWork();
         detached = false;
         append(work);
       } else if (!work.active) {
-        // Resuming a message from an earlier run: its clock continues from
-        // where it stopped, and how that run ended no longer applies.
         const elapsed = Number.isFinite(work.seconds) ? work.seconds : 0;
         work.startedAt = Date.now() - elapsed * 1000;
         delete work.seconds;
@@ -661,6 +654,17 @@ function createTurn(chat, chatId, { resume = null } = {}) {
     /** Apply everything accumulated so far this round. Safe to call repeatedly with the same reply. */
     apply({ thinking: thought = '', content = '', toolCalls = [], replay: latest = null } = {}) {
       if (latest) replay = latest;
+
+      // Everything the model wrote this request, for the speed shown beside the chat.
+      const produced =
+        thought.length +
+        content.length +
+        toolCalls.reduce(
+          (sum, call) => sum + (call.arguments?.length || 0) + (call.name?.length || 0),
+          0,
+        );
+      if (produced > 0) sampleSpeed(chatId, produced);
+
       applyReasoning(thought);
       if (!replying && (content || toolCalls.length)) {
         replying = true;
@@ -670,15 +674,15 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       applyToolCalls(toolCalls);
     },
 
-    /** Final renders and a durable save for the round, however its request ended. */
     async settleRound() {
+      stopSpeed(chatId);
+
       if (round.calls.length) {
         const reasoning = normalizeRoundReasoning({ model: roundModel, ...(replay || {}) });
         if (reasoning) round.reasoning = reasoning;
         else delete round.reasoning;
       }
 
-      // A request that produced nothing for the box leaves no round behind.
       if (!roundHasOutput(round)) {
         const at = work.rounds.indexOf(round);
         if (at !== -1) work.rounds.splice(at, 1);
@@ -690,21 +694,20 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       await persistChat(chatId);
     },
 
-    /** The calls of the current round, in the order they must run. */
     roundCalls() {
       return round ? round.calls : [];
     },
 
-    /** Whether the current round produced any text or calls. */
     roundHasOutput() {
       return Boolean(assistant || round?.calls.length);
     },
 
     /**
-     * Run one call of the current round. `execute` resolves with
+     * Run one call of the current round. `execute(onJob)` resolves with
      * `{ content, failed, attachments }` and rejects only on the user's
-     * abort, which leaves the call running for `finish` to mark as stopped.
-     * Images the call made are kept on it.
+     * abort. `onJob` lets a long-running tool (a video job) report where it
+     * stands: kept on the call as `videoJob`, shown in its header, and
+     * stored, so a reload can pick the job up again.
      */
     async runCall(call, execute) {
       const holder = () =>
@@ -717,11 +720,22 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       const before = holder();
       if (before) repaint(before, false);
 
-      const outcome = await execute();
+      const onJob = (job) => {
+        if (!job || typeof job.id !== 'string') return;
+        call.videoJob = videoJobState(job, call.videoJob || {});
+        const current = holder();
+        if (current) repaint(current, false);
+        persistChat(chatId);
+      };
+
+      const outcome = await execute(onJob);
 
       call.result = outcome.content;
       call.status = outcome.failed ? 'error' : 'done';
       call.seconds = (Date.now() - call.startedAt) / 1000;
+      if (call.videoJob && !outcome.failed) {
+        call.videoJob = { ...call.videoJob, status: 'completed', progress: 100 };
+      }
       const images = normalizeAttachments(outcome.attachments);
       if (images.length) call.attachments = images;
       else delete call.attachments;
@@ -731,16 +745,9 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       await persistChat(chatId);
     },
 
-    /**
-     * Close the turn: calls that never returned are marked stopped (the user
-     * stopped the turn) or skipped (it ended any other way). If the turn ended
-     * before an answer started, the wait is stamped with how it ended, and so
-     * is the round it ended in. Every box and preamble the turn made stops
-     * being active, which shows their buttons — and a box that never received
-     * anything is removed. The answer is given the images the turn made.
-     */
     async finish(outcome = null) {
       const now = Date.now();
+      stopSpeed(chatId);
 
       for (const entry of turnRounds) {
         for (const call of entry.calls) {
@@ -780,6 +787,8 @@ function createTurn(chat, chatId, { resume = null } = {}) {
 
       invalidateContext(chatId);
       await persistChat(chatId);
+      // Frames of any video the turn made, per Attach First / Last Frame.
+      syncFramesQuietly(chatId);
     },
   };
 }
@@ -794,10 +803,6 @@ function appendStopped(chatId) {
   return appendMessage({ role: 'error', content: '*[Stopped by user]*' }, { chatId });
 }
 
-/**
- * Hand the runtime back once a run is over. A stop followed at once by a new
- * send may already own it, and then it is left alone.
- */
 function releaseRuntime(controller, chatId) {
   const current = state.runtime.completionAbort;
   if (current === controller || current === null) {
@@ -807,14 +812,6 @@ function releaseRuntime(controller, chatId) {
   invalidateContext(chatId);
 }
 
-/**
- * The wire messages for a request to `model`: reasoning from the turn in
- * progress is replayed to the model that wrote it, plain text only under the
- * configured field, reasoning carried by a retry rides on the latest user
- * message, and every image goes out as its original or, failing that, its
- * upscaled placeholder. Images carry their ids when the image tools are
- * offered, and the model's own images go back with Send Generated Images on.
- */
 async function apiMessagesFor(chat, model, carriedReasoning = '') {
   const sendGenerated = sendsGeneratedImages();
   const images = await wireImages(chat.messages, { generated: sendGenerated });
@@ -828,44 +825,78 @@ async function apiMessagesFor(chat, model, carriedReasoning = '') {
   });
 }
 
+/** Whether a built payload carries any image part. */
+function hasImageParts(payload) {
+  return payload.some(
+    (message) =>
+      Array.isArray(message.content) && message.content.some((part) => part?.type === 'image_url'),
+  );
+}
+
+function isEmptyReply(reply) {
+  return !reply?.thinking && !reply?.content && !reply?.toolCalls?.length;
+}
+
+/** What to do about images a model cannot see. */
+function imageHint() {
+  return sendsGeneratedImages()
+    ? 'Turn off Send Generated Images, or pick a model that accepts images.'
+    : 'Remove the images, or pick a model that accepts images.';
+}
+
 /**
  * One request to the API, streamed into the turn. Resolves with whether the
  * user stopped it; the round is given its final render and saved before any
  * failure is rethrown.
+ *
+ * Images sent to a model that cannot see them are a hard error, never a
+ * silent empty answer: refused up front when the endpoint reported the model
+ * has no vision, and an error when a request carrying images comes back with
+ * nothing at all.
  */
 async function requestRound({ turn, chat, chatId, signal, forceAnswer, carriedReasoning }) {
-  // Read once: the same model receives the request, the replayed reasoning,
-  // and the tag on whatever reasoning comes back.
   const model = state.data.config.lastModel;
   turn.startRound(model);
 
   let reply = { thinking: '', content: '', toolCalls: [], replay: null };
   let aborted = false;
   let failure = null;
+  let sentImages = false;
 
   try {
+    const messages = await apiMessagesFor(chat, model, carriedReasoning);
+    sentImages = hasImageParts(messages);
+    const caps = capabilitiesFor(model);
+    if (sentImages && caps.vision === false) {
+      throw new Error(
+        `"${model}" does not accept images (as reported by ${capabilitySourceLabel(caps.source)}), ` +
+          `but this request carries some. ${imageHint()}`,
+      );
+    }
     reply = await requestCompletion({
       config: state.data.config,
       model,
-      messages: await apiMessagesFor(chat, model, carriedReasoning),
+      messages,
       tools: toolSchemasFor(model),
       forceAnswer,
       signal,
       onDelta: turn.apply,
     });
-    // The resolved reply can differ from the last delta: text held back as a
-    // possible opening `<think>` tag is only released at the end.
     turn.apply(reply);
   } catch (error) {
     if (error.name === 'AbortError') aborted = true;
     else failure = error;
   }
 
+  if (!failure && !aborted && sentImages && isEmptyReply(reply) && !turn.roundHasOutput()) {
+    failure = new Error(
+      `"${model}" returned an empty reply to a request carrying images: it most likely cannot see images. ${imageHint()}`,
+    );
+  }
+
   await turn.settleRound();
   if (failure) throw failure;
 
-  // Nothing but reasoning (or nothing at all) came back: say so with an empty
-  // reply rather than leaving the turn without an answer.
   if (!aborted && !turn.roundHasOutput()) {
     await appendMessage({ role: 'assistant', content: reply.content }, { chatId });
   }
@@ -874,28 +905,10 @@ async function requestRound({ turn, chat, chatId, signal, forceAnswer, carriedRe
 }
 
 /**
- * Run the model until it answers without asking for a tool.
- *
- * Each round is one request. If the reply carries tool calls they are run in
- * order — never in parallel, since JavaScript calls share `window` and may
- * depend on each other, and an edit may name an image the call before it
- * made — each result is stored on its call, and the transcript is sent
- * again, with each earlier round's reasoning replayed as the provider
- * requires. After `maxToolRounds` of that the model is asked to answer
- * without tools; if it still calls one, the turn ends with an error.
- *
- * If the transcript ends with a thinking message (a retried turn), that
- * message is resumed rather than a new one started. With `carryReasoning`
- * (a retry) and Retry Keeps Thinking on, the reasoning shown so far in the
- * turn is read once, before anything new arrives, and every request of the
- * run carries it on the latest user message.
- *
- * This is a loop, not recursion, so there is exactly one abort controller and
- * one cleanup for the whole turn. The turn is pinned to `chatId`, so switching
- * chats mid-run cannot redirect it.
- *
- * Stopping can leave a call with no result. That is fine: `buildApiMessages`
- * leaves unanswered calls out of the next request.
+ * Run the model until it answers without asking for a tool. Each round is
+ * one request; calls run in order, never in parallel. After `maxToolRounds`
+ * the model is asked to answer without tools. One abort controller and one
+ * cleanup for the whole turn, pinned to `chatId`.
  */
 async function runTurns(chatId, { carryReasoning = false } = {}) {
   const chat = findChat(chatId);
@@ -917,7 +930,6 @@ async function runTurns(chatId, { carryReasoning = false } = {}) {
 
   const last = chat.messages[chat.messages.length - 1];
   const turn = createTurn(chat, chatId, { resume: isThinking(last) ? last : null });
-  /** How the turn ended when it ended without a reply: 'stopped' or 'failed'. */
   let outcome = null;
 
   try {
@@ -963,8 +975,7 @@ async function runTurns(chatId, { carryReasoning = false } = {}) {
 
       for (const call of calls) {
         setGeneration({ phase: 'tool', tool: call.name });
-        await turn.runCall(call, () => runToolCall(call, { signal, chatId }));
-        // Running code cannot be interrupted, but the loop can stop after it.
+        await turn.runCall(call, (onJob) => runToolCall(call, { signal, chatId, onJob }));
         if (signal.aborted) {
           outcome = 'stopped';
           await appendStopped(chatId);
@@ -984,8 +995,6 @@ async function runTurns(chatId, { carryReasoning = false } = {}) {
       );
     }
   } finally {
-    // Settled before going idle: the live counters stop ticking at idle, and
-    // must already show their final values by then.
     try {
       await turn.finish(outcome);
     } catch (error) {
@@ -995,7 +1004,7 @@ async function runTurns(chatId, { carryReasoning = false } = {}) {
   }
 }
 
-/** Throw when no request can be made: no key, no model, or a model the filter hides. */
+/** Throw when no request can be made: no key, no model, a media model, or one the filter hides. */
 function assertCanRequest() {
   const config = state.data.config;
   if (!config.key) {
@@ -1003,6 +1012,11 @@ function assertCanRequest() {
   }
   if (!config.lastModel) {
     throw new Error('No model selected. Check the connection settings, or add one under Extra Models.');
+  }
+  if (isMediaModel(config.lastModel)) {
+    throw new Error(
+      `"${config.lastModel}" is identified as an image or video model: it is used only by the tools. Pick a chat model.`,
+    );
   }
   if (!passesModelFilter(config.lastModel)) {
     throw new Error(
@@ -1032,17 +1046,17 @@ export async function sendMessage({ text = '', attachments = [], skipApi = false
   if (skipApi) return;
 
   await runTurns(state.data.currentChatId);
+  purgeAfterTurn();
 }
 
 /**
  * Run the model's turn again from the end of the transcript. If that end is a
- * thinking message, the turn picks up where it left off. `carryReasoning`
- * (a retry of the model's work) lets the turn's reasoning so far go along,
- * when Retry Keeps Thinking is on.
+ * thinking message, the turn picks up where it left off.
  */
 export async function regenerate({ carryReasoning = false } = {}) {
   assertCanRequest();
   if (!state.data.currentChatId) return;
 
   await runTurns(state.data.currentChatId, { carryReasoning });
+  purgeAfterTurn();
 }

@@ -17,6 +17,11 @@ import { createToolCallAccumulator, toolCallsOf } from '../../core/tool-calls.js
  * the provider may need it back (`{ text, blocks }`: the raw reasoning field
  * and the thinking blocks, signed or still arriving) — and the promise
  * resolves with the complete set.
+ *
+ * Some servers (LiteLLM, among others) answer a request they cannot serve —
+ * images sent to a model that cannot see, say — with HTTP 200 and an error
+ * inside the stream. That error is thrown like any other, never mistaken for
+ * an empty reply.
  */
 
 /**
@@ -68,6 +73,19 @@ function isEventStream(response) {
   return !(response.headers.get('content-type') || '').includes('application/json');
 }
 
+/** The text of an error a server put in a frame or a body, whatever its shape. */
+function errorMessageOf(error) {
+  if (!error) return '';
+  if (typeof error === 'string') return error;
+  if (typeof error.message === 'string' && error.message) return error.message;
+  if (typeof error.detail === 'string' && error.detail) return error.detail;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return 'The server reported an error.';
+  }
+}
+
 /** The reply shape every caller sees, from whatever has been accumulated. */
 function replyOf({ reasoning, content, blocks, toolCalls }, options) {
   return {
@@ -84,7 +102,8 @@ function replyOf({ reasoning, content, blocks, toolCalls }, options) {
  * `onDelta` fires at most once per network read, and only when something
  * actually grew, so keepalive frames cannot trigger pointless re-renders. A
  * signature arriving counts as growth: it changes what the round replays even
- * though nothing on screen moves.
+ * though nothing on screen moves. A frame carrying an `error` ends the stream
+ * with that error.
  */
 async function parseStream(response, onDelta, idPrefix) {
   const reader = response.body.getReader();
@@ -94,6 +113,7 @@ async function parseStream(response, onDelta, idPrefix) {
   let buffer = '';
   let reasoning = '';
   let content = '';
+  let streamError = '';
 
   const snapshot = (options) =>
     replyOf(
@@ -102,22 +122,29 @@ async function parseStream(response, onDelta, idPrefix) {
     );
 
   const consume = (rawLine) => {
+    if (streamError) return;
     const line = rawLine.trim();
     if (!line.startsWith('data:')) return;
     const payload = line.slice(5).trim();
     if (!payload || payload === '[DONE]') return;
+    let frame;
     try {
-      const frame = JSON.parse(payload);
-      const delta = frame.choices?.[0]?.delta;
-      if (!delta) return;
-      reasoning += reasoningOf(delta);
-      // Servers send `content: null` alongside reasoning and tool-call deltas.
-      if (typeof delta.content === 'string') content += delta.content;
-      thinkingBlocks.add(thinkingBlocksOf(delta));
-      toolCalls.add(delta.tool_calls);
+      frame = JSON.parse(payload);
     } catch {
       /* partial or non-JSON keepalive frame */
+      return;
     }
+    if (frame?.error) {
+      streamError = errorMessageOf(frame.error) || 'The server reported an error.';
+      return;
+    }
+    const delta = frame?.choices?.[0]?.delta;
+    if (!delta) return;
+    reasoning += reasoningOf(delta);
+    // Servers send `content: null` alongside reasoning and tool-call deltas.
+    if (typeof delta.content === 'string') content += delta.content;
+    thinkingBlocks.add(thinkingBlocksOf(delta));
+    toolCalls.add(delta.tool_calls);
   };
 
   const received = () =>
@@ -129,6 +156,12 @@ async function parseStream(response, onDelta, idPrefix) {
     if (received() !== before) onDelta?.(snapshot());
   };
 
+  const failIfErrored = async () => {
+    if (!streamError) return;
+    await reader.cancel().catch(() => {});
+    throw new Error(streamError);
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -138,11 +171,13 @@ async function parseStream(response, onDelta, idPrefix) {
     // The tail may be half a line; keep it until the next read completes it.
     buffer = lines.pop() ?? '';
     flush(lines);
+    await failIfErrored();
   }
 
   // Whatever the server sent without a trailing newline still counts.
   buffer += decoder.decode();
   flush(buffer.split('\n'));
+  await failIfErrored();
 
   // `final` releases anything held back as a possible opening `<think>` tag.
   return snapshot({ final: true });
@@ -175,7 +210,7 @@ export async function requestCompletion({
 
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
-    throw new Error(detail.error?.message || `HTTP ${response.status}`);
+    throw new Error(errorMessageOf(detail.error) || `HTTP ${response.status}`);
   }
 
   // Ids for calls the server did not name must not collide across requests:
@@ -184,6 +219,7 @@ export async function requestCompletion({
 
   if (!isEventStream(response)) {
     const payload = await response.json();
+    if (payload?.error) throw new Error(errorMessageOf(payload.error));
     const message = payload.choices?.[0]?.message;
     const thinkingBlocks = createThinkingBlockAccumulator();
     thinkingBlocks.add(thinkingBlocksOf(message));

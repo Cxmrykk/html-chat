@@ -1,7 +1,8 @@
-import { $ } from '../dom.js';
+import { $, setHidden } from '../dom.js';
 import { state, chatStatsOf } from '../../store/state.js';
 import { escapeHTML } from '../../core/format.js';
 import { pickBoolean } from '../../core/values.js';
+import { estimateTokens } from '../../core/tokens.js';
 import { GLOBAL_SETTINGS } from '../../core/settings-schema.js';
 import { groupChatsByDate } from '../../core/chat-dates.js';
 import {
@@ -12,60 +13,78 @@ import {
   chatPreview,
 } from '../../core/chat-summary.js';
 import { sendsGeneratedImages } from '../../services/images.js';
+import { generationSpeed, speedShown } from '../../services/speed.js';
+import { setMarqueeText, pruneMarquees } from '../marquee.js';
 import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '../icons.js';
 
 /**
- * The sidebar's chat list. It always fills the height the sidebar leaves it
- * and scrolls on its own (see `#chat-list` in `styles/sidebar.css`), so
- * nothing here sizes it.
+ * The sidebar's chat list.
  *
- * A named chat reads its name. Any other reads its token count and how many
- * images it sends (`core/chat-summary.js`), e.g. "1.2k tokens + 5". The
- * tooltip always gives the counts in full and how the chat began. The counts
- * are kept on each chat (`chat.stats`) and only worked out again when that
- * chat changes (`store/state.js`); they are refreshed in place wherever they
- * are shown (`updateChatStats`). Whether generated images are counted follows
- * Send Generated Images. A chat not counted yet reads "…" for a moment.
+ * A named chat reads its name; any other, its token count and how many
+ * images it sends, e.g. "1.2k tokens + 5". While the user changes what a
+ * named chat would send (Counts While Editing), it reads its counts too,
+ * until another chat is opened or a message is sent. The open chat's counts
+ * include what is typed in the composer and the images waiting there.
  *
- * With Chat Date Groups on, the chats sit under date headings (see
- * `core/chat-dates.js`). Each heading is a button that folds its group; a
- * folded group still shows the open chat, so switching chats from the
- * keyboard never lands on one that cannot be seen.
+ * A label that does not fit scrolls (`ui/marquee.js`). While the model
+ * writes, its speed follows the label (Generation Speed). Everything is grey
+ * but a named chat's name; the open chat is in the full text colour.
+ *
+ * With Chat Date Groups on, the chats sit under foldable date headings; a
+ * folded group still shows the open chat.
  */
 
 const ITEM_HINT = 'Export: Alt+Click · Copy transcript: Ctrl+Click';
 const PENDING_LABEL = '…';
 
-/** `{ label, detail, preview }` for a chat, from its stored counts. */
-function summaryOf(chat, generated = sendsGeneratedImages()) {
+function setting(key) {
+  return pickBoolean(true, state.data.config[key], GLOBAL_SETTINGS[key].default);
+}
+
+/** What the composer would add to the open chat: `{ tokens, images }`, or null. */
+function draftOf(chat) {
+  if (chat.id !== state.data.currentChatId || state.session.view !== 'chat') return null;
+  if (state.session.editingMessageIndex !== null || state.session.editingThinking) return null;
+  const text = ($('#chat-input')?.value || '').trim();
+  const images = (state.session.pendingAttachments || []).length;
+  if (!text && !images) return null;
+  return { tokens: estimateTokens(text), images };
+}
+
+function summaryOf(chat, generated = sendsGeneratedImages(), { draft = true } = {}) {
   const stats = chatStatsOf(chat);
   if (!stats) return { label: PENDING_LABEL, detail: 'Counting tokens…', preview: '' };
-  const view = statsView(stats, { generated });
+  let view = statsView(stats, { generated });
+  const extra = draft ? draftOf(chat) : null;
+  if (extra) {
+    view = {
+      messages: view.messages + 1,
+      tokens: view.tokens + extra.tokens,
+      images: view.images + extra.images,
+    };
+  }
   return {
     label: describeChatStats(view),
-    detail: describeChatStatsFully(view),
+    detail: describeChatStatsFully(view) + (extra ? ' (with what you are writing)' : ''),
     preview: stats.preview || '',
   };
 }
 
-/** A chat's counts, e.g. "1.2k tokens + 5". */
+/** A chat's counts, e.g. "1.2k tokens + 5", as stored (no draft). */
 export function chatStatsLabel(chat) {
-  return summaryOf(chat).label;
+  return summaryOf(chat, undefined, { draft: false }).label;
 }
 
-/** How a chat began, on one line. */
 export function chatPreviewOf(chat) {
   const stats = chatStatsOf(chat);
   return stats ? stats.preview || '' : chatPreview(chat);
 }
 
-/** What hovering a chat shows: its counts in full, how it began, and what clicks do. */
-function itemTooltip(summary) {
-  const lines = [summary.detail, summary.preview].filter(Boolean);
+function itemTooltip(summary, name = '') {
+  const lines = [name, summary.detail, summary.preview].filter(Boolean);
   return `${lines.join('\n')}\n\n${ITEM_HINT}`;
 }
 
-/** A chat's rename and delete buttons, shared by the sidebar and the chats page. */
 export function chatActionsHTML(chat) {
   const renameTitle = chatName(chat)
     ? 'Rename (empty removes the name)'
@@ -78,30 +97,65 @@ export function chatActionsHTML(chat) {
 }
 
 function isGrouped() {
-  return pickBoolean(true, state.data.config.chatDateGroups, GLOBAL_SETTINGS.chatDateGroups.default);
+  return setting('chatDateGroups');
 }
 
-function chatItemHTML(chat, generated) {
-  const id = escapeHTML(chat.id);
+function revealsCounts(chat) {
+  return state.session.revealStatsChatId === chat.id && setting('showCountsWhileEditing');
+}
+
+/** What the label reads, and whether it is a name. */
+function labelOf(chat, summary) {
   const name = chatName(chat);
-  const summary = summaryOf(chat, generated);
+  if (name && !revealsCounts(chat)) return { text: name, isName: true };
+  return { text: summary.label, isName: false };
+}
+
+function speedLabel(chat) {
+  if (!speedShown()) return '';
+  const tps = generationSpeed(chat.id);
+  return tps === null ? '' : `${tps.toFixed(1)} t/s`;
+}
+
+function chatItemHTML(chat) {
+  const id = escapeHTML(chat.id);
   const classes = ['chat-item'];
   if (chat.id === state.data.currentChatId) classes.push('active');
-  if (name) classes.push('named');
-
-  const label = name
-    ? `<span class="chat-name">${escapeHTML(name)}</span>`
-    : `<span class="chat-stats" data-chat-stats="${id}">${escapeHTML(summary.label)}</span>`;
+  if (chatName(chat)) classes.push('named');
 
   return `
     <div class="${classes.join(' ')}" data-id="${id}">
-      <div class="chat-item-title" data-command="chat.open" data-chat-preview="${id}"
-           title="${escapeHTML(itemTooltip(summary))}">${label}</div>
+      <div class="chat-item-title" data-command="chat.open">
+        <span class="chat-label"></span>
+        <span class="chat-speed hidden"></span>
+      </div>
       ${chatActionsHTML(chat)}
     </div>`;
 }
 
-/** The heading: the date, then the chevron right beside it. */
+/** Write a chat's label, speed and tooltip into its item. */
+function paintItem(element, chat, generated = sendsGeneratedImages()) {
+  const summary = summaryOf(chat, generated);
+  const { text, isName } = labelOf(chat, summary);
+
+  const label = element.querySelector('.chat-label');
+  if (label) {
+    label.classList.toggle('is-name', isName);
+    setMarqueeText(label, text);
+  }
+
+  const speed = element.querySelector('.chat-speed');
+  if (speed) {
+    const value = speedLabel(chat);
+    setHidden(speed, !value);
+    if (speed.textContent !== value) speed.textContent = value;
+  }
+
+  const title = element.querySelector('.chat-item-title');
+  const tooltip = itemTooltip(summary, isName ? '' : chatName(chat));
+  if (title && title.title !== tooltip) title.title = tooltip;
+}
+
 function groupHeadingHTML(label, collapsed) {
   const hint = collapsed ? 'Show these chats' : 'Hide these chats';
   return `
@@ -113,7 +167,7 @@ function groupHeadingHTML(label, collapsed) {
     </button>`;
 }
 
-function groupedHTML(chats, item) {
+function groupedHTML(chats) {
   const collapsed = new Set(state.session.collapsedChatGroups || []);
 
   return groupChatsByDate(chats)
@@ -122,7 +176,7 @@ function groupedHTML(chats, item) {
       const shown = folded
         ? members.filter((chat) => chat.id === state.data.currentChatId)
         : members;
-      return groupHeadingHTML(label, folded) + shown.map(item).join('');
+      return groupHeadingHTML(label, folded) + shown.map(chatItemHTML).join('');
     })
     .join('');
 }
@@ -134,37 +188,38 @@ export function renderChatList() {
   const chats = state.data.chats;
   if (!chats.length) {
     list.innerHTML = '<p class="list-empty">No chats. Start a new one.</p>';
+    pruneMarquees();
     return;
   }
 
+  list.innerHTML = isGrouped() ? groupedHTML(chats) : chats.map(chatItemHTML).join('');
+  pruneMarquees();
+
   const generated = sendsGeneratedImages();
-  const item = (chat) => chatItemHTML(chat, generated);
-  list.innerHTML = isGrouped() ? groupedHTML(chats, item) : chats.map(item).join('');
+  const byId = new Map(chats.map((chat) => [chat.id, chat]));
+  for (const element of list.querySelectorAll('.chat-item[data-id]')) {
+    const chat = byId.get(element.dataset.id);
+    if (chat) paintItem(element, chat, generated);
+  }
 }
 
 /**
- * Bring every shown count and tooltip of one chat up to date, in place: in
- * the sidebar, and on the chats page when it is open. Never searches the
- * transcript.
+ * Bring a chat's label, speed and tooltip up to date, in place: in the
+ * sidebar, and its counts on the chats page when it is open.
  */
 export function updateChatStats(id) {
   if (!id) return;
   const chat = state.data.chats.find((entry) => entry.id === id);
   if (!chat) return;
 
-  const scopes = [$('#chat-list')];
-  if (state.session.view === 'chats') scopes.push($('#chat-container'));
-
   const selector = CSS.escape(id);
-  const summary = summaryOf(chat);
-  const tooltip = itemTooltip(summary);
-  for (const scope of scopes) {
-    if (!scope) continue;
-    for (const element of scope.querySelectorAll(`[data-chat-stats="${selector}"]`)) {
-      if (element.textContent !== summary.label) element.textContent = summary.label;
-    }
-    for (const element of scope.querySelectorAll(`[data-chat-preview="${selector}"]`)) {
-      if (element.title !== tooltip) element.title = tooltip;
+  const item = $('#chat-list')?.querySelector(`.chat-item[data-id="${selector}"]`);
+  if (item) paintItem(item, chat);
+
+  if (state.session.view === 'chats') {
+    const label = chatStatsLabel(chat);
+    for (const element of $('#chat-container')?.querySelectorAll(`[data-chat-stats="${selector}"]`) || []) {
+      if (element.textContent !== label) element.textContent = label;
     }
   }
 }

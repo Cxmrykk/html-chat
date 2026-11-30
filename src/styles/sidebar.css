@@ -125,6 +125,10 @@
   color: var(--text-muted);
 }
 
+/*
+ * A chat in the list. Everything in it is grey, except a named chat's name;
+ * the open chat is in the full text colour throughout.
+ */
 .chat-item {
   position: relative;
   display: flex;
@@ -133,6 +137,7 @@
   padding: 5px;
   border: 1px solid transparent;
   margin-bottom: 5px;
+  color: var(--text-muted);
   /* Scrolled into view below a sticky date heading, not under it. */
   scroll-margin-top: 2.5em;
 }
@@ -145,9 +150,10 @@
   border-color: var(--border);
   background: var(--bg-inset);
   font-weight: bold;
+  color: var(--text);
 }
 
-/* The chat's name, or its token and image count. */
+/* The chat's name, or its token and image count, then its generation speed. */
 .chat-item-title {
   cursor: pointer;
   flex-grow: 1;
@@ -159,6 +165,36 @@
   margin-right: 10px;
 }
 
+/*
+ * The label is stretched by the row, never sized by its text: it scrolls
+ * when it does not fit (`ui/marquee.js`), which writes its own ellipsis.
+ */
+.chat-label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-label.is-name {
+  font-variant-numeric: normal;
+  color: var(--text);
+}
+
+.chat-speed {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-item.active .chat-label,
+.chat-item.active .chat-speed {
+  color: var(--text);
+}
+
+/* The chats page still uses these. */
 .chat-name,
 .chat-stats {
   min-width: 0;
@@ -180,6 +216,10 @@
   font-size: 0.8em;
   padding: 3px;
   margin-left: 4px;
+}
+
+.chat-item .chat-item-actions button {
+  color: inherit;
 }
 
 .chat-item-actions button .icon {

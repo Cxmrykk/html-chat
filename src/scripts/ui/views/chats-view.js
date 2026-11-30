@@ -1,42 +1,26 @@
 import { $ } from '../dom.js';
 import { state, currentChat } from '../../store/state.js';
 import { escapeHTML } from '../../core/format.js';
-import { pickNumber } from '../../core/values.js';
-import { GLOBAL_SETTINGS } from '../../core/settings-schema.js';
 import { isThinking } from '../../core/roles.js';
 import { roundsOf } from '../../core/thinking.js';
 import { groupChatsByDate, chatTimestamp, chatTimeLabel } from '../../core/chat-dates.js';
 import { createMatcher, searchChat } from '../../core/chat-search.js';
 import { chatName } from '../../core/chat-summary.js';
+import { purgeDays, purgeMaxBytes } from '../../services/conversation.js';
 import { messageMarkdown } from '../components/message.js';
 import { actionRowHTML } from '../components/settings-list.js';
 import { chatStatsLabel, chatPreviewOf, chatActionsHTML } from '../components/chat-list.js';
 
 /**
- * The chats page, opened from the Your Chats heading. It opens with the
- * actions on chats as a whole: exporting the open chat or every chat,
- * importing, Reset Chats, and where Auto-Purge stands. Under them, every
- * chat, grouped by date as in the sidebar: its time, its name if it has one,
- * and its counts.
- *
- * The search typed in the bottom bar (`state.session.chatSearch`) narrows
- * the list to chats whose text matches — every message as copy would give it,
- * reasoning and tool calls included — and shows how many matches each has,
- * with the first in context. Clicking a result opens the chat at the message
- * it was found in. Each message's searchable text is worked out once and
- * kept until the message changes.
+ * The chats page, opened from the Your Chats heading: the actions on chats
+ * as a whole, then every chat, grouped by date, searchable from the bottom
+ * bar.
  */
 
 const NO_MESSAGES = 'No messages yet.';
 
-/** message -> { signature, text }: the searchable text, while the message is unchanged. */
 const searchText = new WeakMap();
 
-/**
- * What tells one state of a message from another, as far as its text goes.
- * Ordinary messages are replaced or reassigned when edited; a thinking
- * message only grows while its turn runs.
- */
 function signatureOf(message) {
   if (!isThinking(message)) return [message.content, message.attachments];
   if (message.active) return null;
@@ -74,9 +58,14 @@ function chatCount(count) {
   return count === 1 ? '1 chat' : `${count} chats`;
 }
 
+/** Where Auto-Purge stands: each rule that is on, or Off. */
 function purgeLabel() {
-  const days = pickNumber(0, state.data.config.autoPurgeDays, GLOBAL_SETTINGS.autoPurgeDays.default);
-  return days > 0 ? `After ${days} day${days === 1 ? '' : 's'} unchanged` : 'Off';
+  const parts = [];
+  const days = purgeDays();
+  const mb = purgeMaxBytes() / (1024 * 1024);
+  if (days > 0) parts.push(`${days} day${days === 1 ? '' : 's'} unchanged`);
+  if (mb > 0) parts.push(`over ${mb} MB`);
+  return parts.length ? parts.join(' · ') : 'Off';
 }
 
 function actionsHTML() {
@@ -125,7 +114,8 @@ function actionsHTML() {
       command: 'settings.toggle',
       label: 'Auto-Purge',
       value: purgeLabel(),
-      title: 'Change Auto-Purge Days under Chats, in the settings. Named chats are never purged.',
+      title:
+        'Change Auto-Purge Days and Auto-Purge Size under Chats, in the settings. Named chats and the open chat are never purged.',
     }),
   ];
 
@@ -222,7 +212,6 @@ export function renderChatsView() {
   const container = $('#chat-container');
   if (!container) return;
 
-  // Re-rendering keeps the scroll; coming from another view starts at the top.
   const previous = container.querySelector(':scope > .settings-panel')?.dataset.page;
   const scroll = previous === 'chats' ? container.scrollTop : 0;
 

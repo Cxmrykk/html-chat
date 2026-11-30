@@ -16,12 +16,20 @@ export const TOOL_NAMES = {
   listImageModels: 'list_image_models',
   generateImage: 'generate_image',
   editImage: 'edit_image',
+  listVideoModels: 'list_video_models',
+  generateVideo: 'generate_video',
+  remixVideo: 'remix_video',
 };
 
 const IMAGE_TOOL_NAMES = [TOOL_NAMES.listImageModels, TOOL_NAMES.generateImage, TOOL_NAMES.editImage];
+const VIDEO_TOOL_NAMES = [TOOL_NAMES.listVideoModels, TOOL_NAMES.generateVideo, TOOL_NAMES.remixVideo];
 
 export function isImageToolName(name) {
   return IMAGE_TOOL_NAMES.includes(name);
+}
+
+export function isVideoToolName(name) {
+  return VIDEO_TOOL_NAMES.includes(name);
 }
 
 export const DEFAULT_JS_TOOL_DESCRIPTION = [
@@ -146,6 +154,84 @@ export function imageToolSchemas() {
   ];
 }
 
+/* ------------------------------------------------------------------ *
+ * Video tools
+ * ------------------------------------------------------------------ */
+
+/** Per-call options the model may set on a video request. */
+const VIDEO_OPTION_PROPERTIES = {
+  seconds: {
+    type: 'string',
+    description:
+      'Optional length in seconds, e.g. "4", "8" or "12". Leave it out unless the user asks for one: models differ in what they accept.',
+  },
+  size: {
+    type: 'string',
+    description:
+      'Optional size, width x height, e.g. "1280x720" (landscape) or "720x1280" (portrait). Leave it out unless the user asks for one.',
+  },
+};
+
+export const TOOL_VIDEO_OPTIONS = Object.keys(VIDEO_OPTION_PROPERTIES);
+
+/** The three video tools, offered together. */
+export function videoToolSchemas() {
+  return [
+    {
+      type: 'function',
+      function: {
+        name: TOOL_NAMES.listVideoModels,
+        description: `List the video models you may use with ${TOOL_NAMES.generateVideo}. Call it before picking a model.`,
+        parameters: { type: 'object', properties: {} },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: TOOL_NAMES.generateVideo,
+        description:
+          `Generate a video from a text prompt with a video model from ${TOOL_NAMES.listVideoModels}, optionally starting from an image in this conversation. ` +
+          'Video generation takes minutes. The user sees the video; you get back its id (like vid_1a2b3c4d5e6f), which ' +
+          `${TOOL_NAMES.remixVideo} takes.`,
+        parameters: {
+          type: 'object',
+          properties: {
+            model: { type: 'string', description: `A video model returned by ${TOOL_NAMES.listVideoModels}.` },
+            prompt: {
+              type: 'string',
+              description:
+                'What the video should show: subject, action, camera, setting, lighting. Complete and self-contained: the video model sees nothing of this conversation.',
+            },
+            image: {
+              type: 'string',
+              description: 'Optional id of an image to start from (its first frame), e.g. "img_1a2b3c4d5e6f".',
+            },
+            ...VIDEO_OPTION_PROPERTIES,
+          },
+          required: ['model', 'prompt'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: TOOL_NAMES.remixVideo,
+        description:
+          `Make a new video from one ${TOOL_NAMES.generateVideo} made, changing what the prompt says and keeping the rest. ` +
+          'Takes minutes, like generating.',
+        parameters: {
+          type: 'object',
+          properties: {
+            video: { type: 'string', description: 'The id of the video to remix, e.g. "vid_1a2b3c4d5e6f".' },
+            prompt: { type: 'string', description: 'The change to make. Self-contained, as for generating.' },
+          },
+          required: ['video', 'prompt'],
+        },
+      },
+    },
+  ];
+}
+
 /** Characters the tool definitions add to every request, for the context estimate. */
 export function toolSchemaChars(tools) {
   return tools.length ? JSON.stringify(tools).length : 0;
@@ -156,6 +242,9 @@ const ACTIVITY_LABELS = {
   [TOOL_NAMES.listImageModels]: 'Listing image models',
   [TOOL_NAMES.generateImage]: 'Generating image',
   [TOOL_NAMES.editImage]: 'Editing image',
+  [TOOL_NAMES.listVideoModels]: 'Listing video models',
+  [TOOL_NAMES.generateVideo]: 'Generating video',
+  [TOOL_NAMES.remixVideo]: 'Remixing video',
 };
 
 /** Send-button wording while a tool runs. */
@@ -279,7 +368,7 @@ function tenseOf(call) {
 
 const JAVASCRIPT_VERBS = { active: 'Running JavaScript', past: 'Ran JavaScript', none: 'JavaScript' };
 
-const IMAGE_VERBS = {
+const MEDIA_VERBS = {
   [TOOL_NAMES.listImageModels]: {
     active: 'Listing image models',
     past: 'Listed image models',
@@ -287,13 +376,20 @@ const IMAGE_VERBS = {
   },
   [TOOL_NAMES.generateImage]: { active: 'Generating image', past: 'Generated image', none: 'Image generation' },
   [TOOL_NAMES.editImage]: { active: 'Editing image', past: 'Edited image', none: 'Image edit' },
+  [TOOL_NAMES.listVideoModels]: {
+    active: 'Listing video models',
+    past: 'Listed video models',
+    none: 'List video models',
+  },
+  [TOOL_NAMES.generateVideo]: { active: 'Generating video', past: 'Generated video', none: 'Video generation' },
+  [TOOL_NAMES.remixVideo]: { active: 'Remixing video', past: 'Remixed video', none: 'Video remix' },
 };
 
 /**
  * The one-line header of a call: what it does, in the tense of its status
  * (`verb`), and what it was given (`detail`: the first line of the code, or
- * of the image prompt). `scope` is always empty now that no tool is limited
- * to a set of files.
+ * of the prompt). `scope` is always empty now that no tool is limited to a
+ * set of files.
  */
 export function toolCallHeadline(call) {
   const tense = tenseOf(call);
@@ -306,9 +402,9 @@ export function toolCallHeadline(call) {
     };
   }
 
-  if (IMAGE_VERBS[call?.name]) {
+  if (MEDIA_VERBS[call?.name]) {
     const model = stringArgument(call, 'model').trim();
-    const verb = IMAGE_VERBS[call.name][tense];
+    const verb = MEDIA_VERBS[call.name][tense];
     return {
       verb: model ? `${verb} with ${model}` : verb,
       detail: truncate(firstLine(stringArgument(call, 'prompt')), MAX_HEADLINE_CODE),
@@ -351,7 +447,7 @@ export function toolCallRequestMarkdown(call) {
   return fenced(raw, 'json');
 }
 
-/** One call, request, result and images, as markdown: what copy and the transcript export use. */
+/** One call, request, result and attachments, as markdown: what copy and the transcript export use. */
 export function toolCallMarkdown(call) {
   const { verb } = toolCallHeadline(call);
   const title = `**${verb}:**`;

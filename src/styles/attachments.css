@@ -3,9 +3,9 @@
  *
  * A drop-down at the bottom of a message. Its header has the same geometry
  * as a tool call's (padding, font size, line height, icon column), so the two
- * read as one family. Inside it, the images are tiled in two equal columns,
- * each in a square as wide as its column, showing the whole image: nothing
- * scrolls or zooms in the grid.
+ * read as one family. Inside it, the images (and videos) are tiled in two
+ * equal columns, each in a square as wide as its column, showing the whole
+ * picture: nothing scrolls or zooms in the grid.
  *
  * A click on an image opens it (`.expanded`, ui/components/attachments.js):
  * the grid shows that image alone, in a square as wide as the whole area. The
@@ -14,6 +14,9 @@
  * put: X to close in the top-left corner, and the image's actions in the
  * top-right one, each 10px in from its edge (on the right, from the
  * scrollbar, when there is one).
+ *
+ * A video shows its thumbnail with a play mark in the grid; opened, it is a
+ * player as wide as the area, at the video's own aspect ratio.
  *
  * Over a grid image there is nothing but, while editing, its corner buttons.
  * Its caption carries the tag, `[name]`, on the left, red with a `(!)` prefix
@@ -158,6 +161,50 @@
   margin: auto;
   object-fit: fill;
   cursor: default;
+}
+
+/* ---- Videos ---- */
+
+.attachment-video {
+  display: none;
+  width: 100%;
+  height: auto;
+  background: #000;
+}
+
+/* A play mark over a video's thumbnail in the grid. */
+.attachment-play {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  color: #fff;
+}
+
+.attachment-play .icon {
+  width: 2.5em;
+  height: 2.5em;
+  filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.8));
+}
+
+.attachment.is-video.expanded .attachment-play {
+  display: none;
+}
+
+.attachment.is-video.expanded .attachment-viewer {
+  aspect-ratio: auto;
+  overflow: hidden;
+  display: block;
+}
+
+.attachment.is-video.expanded:not(.is-placeholder) .video-poster {
+  display: none;
+}
+
+.attachment.is-video.expanded:not(.is-placeholder) .attachment-video {
+  display: block;
 }
 
 /* ---- Buttons over the image ---- */

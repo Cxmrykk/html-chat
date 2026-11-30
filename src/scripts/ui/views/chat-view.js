@@ -16,16 +16,15 @@ import { rowAt } from '../rows.js';
 /**
  * The transcript.
  *
- * A long chat is not built all at once. Its newest messages go in first, with
- * their math and code done, and the view is placed exactly as before; the
- * older ones are then added above them in idle moments, a chunk at a time,
- * with the view held still so nothing on screen moves. Rows added that way
- * are typeset only once they come near the screen (an IntersectionObserver),
- * again with the view held still. Off-screen rows are also skipped by layout
- * and paint altogether (`content-visibility` in `styles/chat.css`).
+ * A long chat is not built all at once: its newest messages go in first, and
+ * older ones are added above them in idle moments, with the view held still.
+ * Rows added that way are typeset once they come near the screen.
  *
- * Anything that needs a row that is not built yet (jumping to a search
- * result) builds the rest first.
+ * Toggling a box keeps the clicked header still on screen (`keepStill`).
+ * When what follows it shrinks at the very bottom of the chat, there is no
+ * room left to scroll, so an invisible spacer (the "slack") makes up the
+ * difference; it shrinks away as the user scrolls up, and goes with any
+ * change to the rows.
  */
 
 const JS_EXECUTION_BANNER = `
@@ -39,28 +38,20 @@ const JS_EXECUTION_BANNER = `
 
 const EMPTY_CHAT = '<p class="empty-chat-msg">It is empty in here. Send a prompt.</p>';
 
-/**
- * How close to the bottom still counts as "following along". A couple of lines
- * of slack, so sub-pixel rounding or a stray wheel tick does not detach the
- * view mid-stream.
- */
 const STICK_THRESHOLD_PX = 48;
 
-/** The newest rows built straight away: at least this many... */
 const INITIAL_MIN_ROWS = 8;
-/** ...more while they hold less than this much text... */
 const INITIAL_WEIGHT = 60000;
-/** ...and never more than this many. */
 const INITIAL_MAX_ROWS = 120;
-/** Each idle chunk of older rows: at most this many, or this much text. */
 const CHUNK_MAX_ROWS = 30;
 const CHUNK_WEIGHT = 80000;
-/** Rows are typeset when they come this close to the screen. */
 const NEAR_PX = 1500;
 
-/** Bumped by every full render, so idle work from an older one stops. */
+const SLACK_CLASS = 'scroll-slack';
+/** A row's bottom margin, which the slack cancels so the last row keeps its place. */
+const ROW_GAP_PX = 20;
+
 let generation = 0;
-/** The index of the oldest message that has a row. */
 let firstRendered = 0;
 let cancelLoad = null;
 let observer = null;
@@ -69,7 +60,6 @@ let observer = null;
  * Building rows
  * ------------------------------------------------------------------ */
 
-/** Roughly how much a message costs to build: its visible text. */
 function weightOf(message) {
   if (!message) return 0;
   if (isThinking(message)) {
@@ -105,10 +95,6 @@ function rowElements(container) {
   return [...container.children].filter((element) => element.hasAttribute('data-index'));
 }
 
-/**
- * Where the first full render starts: the newest rows, plus anything the
- * session points at (the message being edited, the opened image).
- */
 function initialStart(messages) {
   let start = messages.length;
   let weight = 0;
@@ -129,10 +115,55 @@ function initialStart(messages) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Slack
+ * ------------------------------------------------------------------ */
+
+function slackOf(container) {
+  const last = container?.lastElementChild;
+  return last?.classList.contains(SLACK_CLASS) ? last : null;
+}
+
+function dropSlack(container) {
+  slackOf(container)?.remove();
+}
+
+function growSlack(container, amount) {
+  let slack = slackOf(container);
+  if (!slack) {
+    slack = document.createElement('div');
+    slack.className = SLACK_CLASS;
+    slack.setAttribute('aria-hidden', 'true');
+    // Cancels the bottom margin the last row gains once it is not last.
+    slack.style.marginTop = `-${ROW_GAP_PX}px`;
+    slack.style.pointerEvents = 'none';
+    slack.dataset.height = '0';
+    container.appendChild(slack);
+  }
+  const height = (Number(slack.dataset.height) || 0) + amount;
+  slack.dataset.height = String(height);
+  slack.style.height = `${height}px`;
+}
+
+/** Shrink the slack to what is still on screen: as the user scrolls up, it goes. */
+export function trimScrollSlack() {
+  const container = $('#chat-container');
+  const slack = slackOf(container);
+  if (!slack) return;
+  const visible = Math.max(0, container.scrollTop + container.clientHeight - slack.offsetTop);
+  const current = Number(slack.dataset.height) || 0;
+  if (visible >= current) return;
+  if (visible <= 0) {
+    slack.remove();
+    return;
+  }
+  slack.dataset.height = String(visible);
+  slack.style.height = `${visible}px`;
+}
+
+/* ------------------------------------------------------------------ *
  * Keeping the view still
  * ------------------------------------------------------------------ */
 
-/** The first row (or banner) whose bottom is below the top of the view. */
 function anchorRow(container) {
   const top = container.getBoundingClientRect().top;
   const children = container.children;
@@ -151,10 +182,6 @@ function anchorRow(container) {
   return found;
 }
 
-/**
- * Run `change`, then scroll so the row at the top of the view is exactly
- * where it was. Works the same in every browser, scroll anchoring or not.
- */
 function keepScroll(container, change) {
   if (!container) {
     change();
@@ -168,6 +195,34 @@ function keepScroll(container, change) {
     const shift = anchor.getBoundingClientRect().top - before;
     if (Math.abs(shift) >= 0.5) container.scrollTop += shift;
   }
+}
+
+/**
+ * Run `change`, then scroll so that the element `find()` returns (looked up
+ * again afterwards, since the row may have been rebuilt) is exactly where it
+ * was on screen. Adds slack when the chat is too short to scroll that far.
+ * Returns what `change` returned.
+ */
+export function keepStill(find, change) {
+  const container = $('#chat-container');
+  const target = container ? find() : null;
+  if (!target) return change();
+
+  const before = target.getBoundingClientRect().top;
+  holdScrollAnchoring(container);
+  const result = change();
+
+  const after = find();
+  if (after?.isConnected) {
+    const shift = after.getBoundingClientRect().top - before;
+    if (Math.abs(shift) >= 0.5) {
+      const wanted = container.scrollTop + shift;
+      const max = container.scrollHeight - container.clientHeight;
+      if (wanted > max) growSlack(container, wanted - max);
+      container.scrollTop = Math.max(0, wanted);
+    }
+  }
+  return result;
 }
 
 /* ------------------------------------------------------------------ *
@@ -196,7 +251,6 @@ function lazyObserver() {
   return observer;
 }
 
-/** Typeset these rows once they come near the screen (or now, without an observer). */
 function observeRows(rows) {
   const pending = rows.filter((row) => !isRowEnhanced(row));
   if (!pending.length) return;
@@ -208,7 +262,6 @@ function observeRows(rows) {
   for (const row of pending) watcher.observe(row);
 }
 
-/** Typeset, now, every row within reach of the view. */
 function enhanceNearView(container, rows) {
   const box = container.getBoundingClientRect();
   const top = box.top - NEAR_PX;
@@ -247,7 +300,6 @@ function scheduleLoad(gen) {
   });
 }
 
-/** Build the next older rows above the oldest one there is (`all`: every one left). */
 function loadChunk(gen, { all = false } = {}) {
   if (gen !== generation || state.session.view !== 'chat' || firstRendered <= 0) return;
   const container = $('#chat-container');
@@ -283,7 +335,6 @@ function loadChunk(gen, { all = false } = {}) {
   if (start > 0 && !all) scheduleLoad(gen);
 }
 
-/** Build every row not built yet, now. */
 function loadAll() {
   if (firstRendered <= 0) return;
   stopLoading();
@@ -294,12 +345,6 @@ function loadAll() {
  * Public API
  * ------------------------------------------------------------------ */
 
-/**
- * True when the transcript is at (or very near) the bottom.
- *
- * Must be read *before* a message grows: a streaming reply pushes the bottom
- * away, so measuring afterwards always reports the user as scrolled up.
- */
 export function isPinnedToBottom() {
   const container = $('#chat-container');
   if (!container) return false;
@@ -317,22 +362,23 @@ export function scrollToBottom() {
  * top of the last message otherwise.
  */
 export function positionAtEnd(container = $('#chat-container')) {
-  const last = container?.lastElementChild;
+  if (!container) return;
+  dropSlack(container);
+  const last = container.lastElementChild;
   if (!last || !last.classList.contains('msg')) return;
   container.scrollTop = last.classList.contains('user')
     ? container.scrollHeight
     : last.offsetTop - 15;
 }
 
-/** The index of the oldest message that has a row; older ones are still being built. */
 export function renderedFrom() {
   return firstRendered;
 }
 
-/** Remove the rows of messages from `length` on, after a truncation. */
 export function removeRowsFrom(length) {
   const container = $('#chat-container');
   if (!container) return;
+  dropSlack(container);
   let row = container.lastElementChild;
   while (row && row.hasAttribute('data-index') && Number(row.dataset.index) >= length) {
     const previous = row.previousElementSibling;
@@ -366,7 +412,6 @@ export function renderChatView({ preserveScroll = false } = {}) {
     return;
   }
 
-  // Keeping the scroll only means something with every row there, typeset.
   const start = preserveScroll ? 0 : initialStart(messages);
   const { html, raws } = rowsMarkup(messages, start, messages.length);
   container.innerHTML = banner + html;
@@ -385,11 +430,11 @@ export function renderChatView({ preserveScroll = false } = {}) {
   if (start > 0) scheduleLoad(generation);
 }
 
-/** Mount a new message; `follow: false` leaves the scroll position alone. */
 export function appendMessageToView(message, index, { follow = true } = {}) {
   const container = $('#chat-container');
   if (!container) return;
 
+  dropSlack(container);
   container.querySelector(':scope > .empty-chat-msg')?.remove();
   mountMessage(container, message, index, {
     editing: state.session.editingMessageIndex === index,

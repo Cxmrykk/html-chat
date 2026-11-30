@@ -11,50 +11,29 @@ import {
   listedModels,
   imageModels,
   imageToolModels,
+  videoModels,
+  videoToolModels,
   modelFilter,
   filterableModels,
 } from '../../services/models.js';
 
 /**
- * The advanced settings screen. Its main page opens with Quick Actions, cards
- * that act as soon as they are clicked: exporting and importing the settings,
- * and resetting every setting. (Chats are exported, imported and reset on the
- * chats page.) Then it holds every setting. Three more pages pick models:
- *
- *   - Filter Models, opened from a row under API & Connections, lists every
- *     text model the dropdown could offer, and a click puts one on the
- *     filter's list or takes it off. Model Filter Mode decides whether the
- *     list hides those models (blacklist) or offers only them (whitelist).
- *   - Identify Image Models lists every model there is to pick from, and a
- *     click marks or unmarks one as an image model. Image models are only
- *     ever used by the image tools; the chat is for text models.
- *   - Toggle Image Models lists the image models alone, every one allowed by
- *     default, and a click switches one off (or on again) for the image
- *     tools. Its row is greyed out while no image model is identified.
- *
- * On the main page, the LLM parameters (the per-model settings, all under
- * LLM Behavior) are shown for the model picked in a selector at the top of
- * their group: "All models" for the defaults every model inherits, or one
- * model for its own overrides. Every other setting is shared by all models
- * and ignores it. The selector, like every dropdown setting, is a setting
- * row with a transparent native `<select>` laid over it. On/Off settings are
- * switches that flip with a click.
+ * The advanced settings screen: Quick Actions, then every setting. More
+ * pages pick models: Filter Models, Identify and Toggle Image Models, and
+ * Identify and Toggle Video Models. Image and video models are only used by
+ * their tools; the chat is for text models.
  */
 
 const ALL_MODELS_LABEL = 'All models (defaults)';
 const SELECT_ID = 'settings-model-select';
 const IMAGE_CATEGORY = GLOBAL_SETTINGS.sendGeneratedImages.category;
+const VIDEO_CATEGORY = GLOBAL_SETTINGS.videoCacheMB.category;
 const FILTER_CATEGORY = GLOBAL_SETTINGS.modelFilterMode.category;
 
 /* ------------------------------------------------------------------ *
  * Main page
  * ------------------------------------------------------------------ */
 
-/**
- * The settings exports and resets, as setting cards under a heading of their
- * own. Reset All Settings follows the model picked for LLM Behavior: with one
- * picked, it removes only its overrides.
- */
 function quickActionsHTML(model) {
   const cards = [
     actionRowHTML({
@@ -62,7 +41,7 @@ function quickActionsHTML(model) {
       label: 'Export Settings',
       value: 'Without API key',
       title:
-        'Download every setting, per-model override, image model selection and the model filter as a JSON file. The API key is left out.',
+        'Download every setting, per-model override, image and video model selection and the model filter as a JSON file. The API key is left out.',
     }),
     actionRowHTML({
       command: 'settings.import',
@@ -76,7 +55,7 @@ function quickActionsHTML(model) {
       value: model ? `Overrides for ${truncate(model, 20)}` : 'To defaults',
       title: model
         ? `Remove every LLM Behavior override for ${model}`
-        : 'Reset every setting to its default (per-model overrides, image models and the model filter list are kept)',
+        : 'Reset every setting to its default (per-model overrides, image and video models and the model filter list are kept)',
     }),
   ];
 
@@ -87,16 +66,10 @@ function quickActionsHTML(model) {
     <div class="settings-group">${cards.join('')}</div>`;
 }
 
-/** The categories that hold per-model settings, where the selector goes. */
 function perModelCategories() {
   return new Set(PER_MODEL_KEYS.map((key) => GLOBAL_SETTINGS[key].category || 'Other'));
 }
 
-/**
- * Every model on offer, plus any that still has overrides but is no longer
- * listed, so its overrides can be seen and removed. Models with overrides are
- * marked.
- */
 function modelChoices(selected) {
   const config = state.data.config;
   const models = mergeModelLists(
@@ -122,7 +95,6 @@ function modelSelectorHTML(selected) {
   });
 }
 
-/** The row that opens Filter Models, after Model Filter Mode. */
 function filterRowHTML() {
   const { mode, list } = modelFilter();
   const whitelist = mode === 'whitelist';
@@ -142,28 +114,25 @@ function filterRowHTML() {
   });
 }
 
-/** The two rows that open the image model pickers, at the top of Image Generation. */
-function imagePageRowsHTML() {
-  const selected = imageModels();
-  const tools = imageToolModels();
+/** The two rows that open a kind's model pickers (image or video). */
+function mediaPageRowsHTML({ kind, plural, identifyKey, toolsKey, selected, tools }) {
   const none = !selected.length;
-
   return [
     actionRowHTML({
       command: 'settings.openPage',
-      key: 'imageModels',
-      label: 'Identify Image Models',
+      key: identifyKey,
+      label: `Identify ${kind} Models`,
       value: none ? 'None' : `${selected.length} identified`,
-      title: 'Choose which models are image models',
+      title: `Choose which models are ${plural} models`,
     }),
     actionRowHTML({
       command: 'settings.openPage',
-      key: 'imageToolModels',
-      label: 'Toggle Image Models',
-      value: none ? 'No image models' : `${tools.length} of ${selected.length}`,
+      key: toolsKey,
+      label: `Toggle ${kind} Models`,
+      value: none ? `No ${plural} models` : `${tools.length} of ${selected.length}`,
       title: none
-        ? 'Identify at least one image model first'
-        : 'Choose which image models the image tools may use',
+        ? `Identify at least one ${plural} model first`
+        : `Choose which ${plural} models the ${plural} tools may use`,
       disabled: none,
     }),
   ].join('');
@@ -173,7 +142,26 @@ function mainPageHTML() {
   const model = state.session.settingsModel;
   const selector = modelSelectorHTML(model);
   const leadRows = Object.fromEntries([...perModelCategories()].map((category) => [category, selector]));
-  leadRows[IMAGE_CATEGORY] = (leadRows[IMAGE_CATEGORY] || '') + imagePageRowsHTML();
+  leadRows[IMAGE_CATEGORY] =
+    (leadRows[IMAGE_CATEGORY] || '') +
+    mediaPageRowsHTML({
+      kind: 'Image',
+      plural: 'image',
+      identifyKey: 'imageModels',
+      toolsKey: 'imageToolModels',
+      selected: imageModels(),
+      tools: imageToolModels(),
+    });
+  leadRows[VIDEO_CATEGORY] =
+    (leadRows[VIDEO_CATEGORY] || '') +
+    mediaPageRowsHTML({
+      kind: 'Video',
+      plural: 'video',
+      identifyKey: 'videoModels',
+      toolsKey: 'videoToolModels',
+      selected: videoModels(),
+      tools: videoToolModels(),
+    });
   const trailRows = { [FILTER_CATEGORY]: filterRowHTML() };
 
   return `
@@ -201,7 +189,6 @@ function noteHTML(text) {
   return `<p class="settings-note">${escapeHTML(text)}</p>`;
 }
 
-/** One model in a picker: a button that toggles it. */
 function choiceRowHTML({ command, id, name, on, onLabel, offLabel, title }) {
   return `
     <button class="setting-row setting-choice${on ? ' is-on' : ''}" data-command="${command}"
@@ -211,14 +198,13 @@ function choiceRowHTML({ command, id, name, on, onLabel, offLabel, title }) {
     </button>`;
 }
 
-/** Every text model the dropdown could offer, plus any on the list that is not one any more. */
+const NO_MODELS = 'No models are listed yet. Check the connection settings, or add some under Extra Models.';
+
 function modelFilterRowsHTML() {
   const { mode, list } = modelFilter();
   const candidates = filterableModels();
   const models = mergeModelLists(candidates, list);
-  if (!models.length) {
-    return noteHTML('No models are listed yet. Check the connection settings, or add some under Extra Models.');
-  }
+  if (!models.length) return noteHTML(NO_MODELS);
 
   const whitelist = mode === 'whitelist';
   return models
@@ -247,49 +233,43 @@ function modelFilterNote() {
 }
 
 /** Every listed model, plus any identified one the server no longer lists. */
-function imageModelRowsHTML() {
-  const selected = imageModels();
+function identifyRowsHTML({ selected, command, onLabel, plural }) {
   const listed = listedModels();
   const models = mergeModelLists(listed, selected);
-  if (!models.length) {
-    return noteHTML('No models are listed yet. Check the connection settings, or add some under Extra Models.');
-  }
+  if (!models.length) return noteHTML(NO_MODELS);
 
   return models
     .map((id) => {
       const on = selected.includes(id);
       return choiceRowHTML({
-        command: 'settings.toggleImageModel',
+        command,
         id,
         name: listed.includes(id) ? id : `${id} (not listed)`,
         on,
-        onLabel: 'Image model',
+        onLabel,
         offLabel: 'Off',
-        title: on ? `Stop treating ${id} as an image model` : `Treat ${id} as an image model`,
+        title: on ? `Stop treating ${id} as a ${plural} model` : `Treat ${id} as a ${plural} model`,
       });
     })
     .join('');
 }
 
-/** The image models, each allowed for the tools unless switched off. */
-function toolModelRowsHTML() {
-  const selected = imageModels();
+/** The identified models, each allowed for the tools unless switched off. */
+function toolRowsHTML({ selected, tools, command, plural, identifyLabel }) {
   if (!selected.length) {
-    return noteHTML('No image models are identified. Identify some under Identify Image Models first.');
+    return noteHTML(`No ${plural} models are identified. Identify some under ${identifyLabel} first.`);
   }
-  const tools = imageToolModels();
-
   return selected
     .map((id) => {
       const on = tools.includes(id);
       return choiceRowHTML({
-        command: 'settings.toggleImageToolModel',
+        command,
         id,
         name: id,
         on,
         onLabel: 'Tool',
         offLabel: 'Off',
-        title: on ? `Stop the image tools from using ${id}` : `Let the image tools use ${id}`,
+        title: on ? `Stop the ${plural} tools from using ${id}` : `Let the ${plural} tools use ${id}`,
       });
     })
     .join('');
@@ -307,14 +287,55 @@ const PAGES = {
       'Click a model to mark it as an image model, and again to unmark it. Image models are used only by the image tools ' +
       '(Image Manipulation, in the sidebar), through the Images API (/images/generations and /images/edits). They are never ' +
       'offered in the model dropdown: the chat is for text models. Nothing is detected: only the models marked here are image models.',
-    rows: imageModelRowsHTML,
+    rows: () =>
+      identifyRowsHTML({
+        selected: imageModels(),
+        command: 'settings.toggleImageModel',
+        onLabel: 'Image model',
+        plural: 'image',
+      }),
   },
   imageToolModels: {
     title: 'Toggle Image Models',
     note: () =>
       'The image tools (Image Manipulation, in the sidebar) may use every identified image model unless it is switched off here. ' +
       'Click a model to switch it off, and again to switch it back on.',
-    rows: toolModelRowsHTML,
+    rows: () =>
+      toolRowsHTML({
+        selected: imageModels(),
+        tools: imageToolModels(),
+        command: 'settings.toggleImageToolModel',
+        plural: 'image',
+        identifyLabel: 'Identify Image Models',
+      }),
+  },
+  videoModels: {
+    title: 'Identify Video Models',
+    note: () =>
+      'Click a model to mark it as a video model, and again to unmark it. Video models are used only by the video tools ' +
+      '(Video Manipulation, in the sidebar), through the Videos API (/videos). They are never offered in the model dropdown. ' +
+      'Nothing is detected: only the models marked here are video models.',
+    rows: () =>
+      identifyRowsHTML({
+        selected: videoModels(),
+        command: 'settings.toggleVideoModel',
+        onLabel: 'Video model',
+        plural: 'video',
+      }),
+  },
+  videoToolModels: {
+    title: 'Toggle Video Models',
+    note: () =>
+      'The video tools (Video Manipulation, in the sidebar) may use every identified video model unless it is switched off here. ' +
+      'Click a model to switch it off, and again to switch it back on.',
+    rows: () =>
+      toolRowsHTML({
+        selected: videoModels(),
+        tools: videoToolModels(),
+        command: 'settings.toggleVideoToolModel',
+        plural: 'video',
+        identifyLabel: 'Identify Video Models',
+      }),
   },
 };
 
@@ -334,7 +355,6 @@ function subPageHTML(name, page) {
  * Rendering
  * ------------------------------------------------------------------ */
 
-/** What has the keyboard inside the view, so a re-render can give it back. */
 function focusedControl(container) {
   const element = document.activeElement;
   if (!element || !container.contains(element)) return null;
@@ -364,8 +384,6 @@ export function renderSettingsView() {
   const requested = state.session.settingsPage;
   const name = PAGES[requested] ? requested : 'main';
 
-  // Re-rendering the same page keeps its scroll and the keyboard where they
-  // were; a different page starts at the top.
   const previous = container.querySelector(':scope > .settings-panel')?.dataset.page;
   const scroll = previous === name ? container.scrollTop : 0;
   const focus = focusedControl(container);

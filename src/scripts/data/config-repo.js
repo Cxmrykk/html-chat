@@ -17,11 +17,17 @@ const BASE_CONFIG = {
   imageModels: [],
   /** Image models the image tools may not use (Toggle Image Models). Every other one they may. */
   imageToolExcluded: [],
+  /** The models picked by hand as video models (Identify Video Models). */
+  videoModels: [],
+  /** Video models the video tools may not use (Toggle Video Models). Every other one they may. */
+  videoToolExcluded: [],
   /** The models Filter Models names: hidden or shown alone, per Model Filter Mode. */
   modelFilterList: [],
   jsExecution: false,
   /** The sidebar's Image Manipulation switch: whether the image tools may be offered. */
   imageGeneration: false,
+  /** The sidebar's Video Manipulation switch: whether the video tools may be offered. */
+  videoGeneration: false,
   lastModel: '',
   reasoningEffort: DEFAULT_EFFORT,
   availableReasoningLevels: 'none\nlow\nmedium\nhigh',
@@ -136,9 +142,12 @@ export function normalizeConfig(record) {
   config.modelParams = normalizeModelParams(config.modelParams);
   config.imageModels = modelNamesFrom(config.imageModels);
   config.imageToolExcluded = modelNamesFrom(config.imageToolExcluded);
+  config.videoModels = modelNamesFrom(config.videoModels);
+  config.videoToolExcluded = modelNamesFrom(config.videoToolExcluded);
   config.modelFilterList = modelNamesFrom(config.modelFilterList);
   config.jsExecution = Boolean(config.jsExecution);
   config.imageGeneration = Boolean(config.imageGeneration);
+  config.videoGeneration = Boolean(config.videoGeneration);
   config.url = typeof config.url === 'string' ? config.url : BASE_CONFIG.url;
   config.key = typeof config.key === 'string' ? config.key : '';
   return config;

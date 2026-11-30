@@ -2,15 +2,13 @@ import { findChat } from '../../store/state.js';
 import { imageToolModels } from '../models.js';
 import { createImages, toolImageParams } from '../image-generation.js';
 import { uploadBlob, sendsGeneratedImages } from '../images.js';
-import { allImagesOf, imageRef, findImageByRef } from '../../core/attachments.js';
+import { allImagesOf, imageRef, findImageByRef, isImage } from '../../core/attachments.js';
 import { TOOL_NAMES } from '../../core/tools.js';
 
 /**
  * The image tools: listing the image models the user allowed, generating
- * from a prompt, and editing images already in the chat. A failure is a
- * result the model can read and act on (another model, a better prompt); only
- * the user's abort propagates. Image Parameters are not sent from here: only
- * the options the call itself set.
+ * from a prompt, and editing images already in the chat (videos excluded;
+ * their frames, once attached, are images like any other).
  */
 
 const failure = (content) => ({ content, failed: true });
@@ -34,10 +32,6 @@ function refsOf(value) {
   return [];
 }
 
-/**
- * The tool result: the new images' ids and sizes, what was done to fit each
- * to the requested size (`notes`), and what the model can do next.
- */
 function report(verb, model, records, revisedPrompt, notes = []) {
   const count = records.length === 1 ? '1 image' : `${records.length} images`;
   const lines = [`${verb} ${count} with ${model}:`];
@@ -88,11 +82,7 @@ export async function generateImage(args, { signal } = {}) {
   };
 }
 
-/**
- * Edit with the images `args.images` names: any image in this chat, pasted by
- * the user or made by an earlier call. Only an original can be edited; a
- * placeholder is too coarse to be worth sending.
- */
+/** Edit with the images `args.images` names. Only an original can be edited. */
 export async function editImage(args, { signal, chatId } = {}) {
   const problem = modelProblem(args.model) || promptProblem(args.prompt);
   if (problem) return failure(problem);
@@ -102,7 +92,7 @@ export async function editImage(args, { signal, chatId } = {}) {
     return failure('Error: `images` must list the ids of the images to edit, e.g. ["img_1a2b3c4d5e6f"].');
   }
 
-  const known = (findChat(chatId)?.messages || []).flatMap(allImagesOf);
+  const known = (findChat(chatId)?.messages || []).flatMap(allImagesOf).filter(isImage);
   const sources = [];
   for (const ref of refs) {
     const attachment = findImageByRef(known, ref);

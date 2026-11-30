@@ -2,61 +2,36 @@ import { EVENTS } from '../store/events.js';
 import { state, emit } from '../store/state.js';
 import { GLOBAL_SETTINGS } from '../core/settings-schema.js';
 import { pickNumber, pickInteger, pickBoolean } from '../core/values.js';
-import { allImagesOf, imagesToSend, normalizeAttachment } from '../core/attachments.js';
+import { allImagesOf, imagesToSend, normalizeAttachment, isImage } from '../core/attachments.js';
 import * as imageCache from '../data/image-cache.js';
 import { visionScaling, scalingKey, scaledSize, scaleImageBlob } from './image-scaling.js';
 
 /**
  * Original images: taking them in, keeping them for the session (and, within
  * a cap, across reloads), restoring them from files, and turning attachments
- * into what a request sends.
+ * into what a request sends. Videos are `services/videos.js`, which borrows
+ * the hashing and placeholder drawing from here.
  *
- * A chat stores only an attachment's record (`core/attachments.js`). The
- * original is held here by hash, in memory as an object URL, and copied into
- * the Cache API (`data/image-cache.js`) while it fits. An image found in
- * neither is a placeholder: shown pixelated, and sent scaled up to the
- * original's size, since endpoints refuse images that small. Images the model
- * generated are held exactly the same way.
+ * A chat stores only an attachment's record. The original is held here by
+ * hash, in memory as an object URL, and copied into the Cache API while it
+ * fits. An image found in neither is a placeholder: shown pixelated, and sent
+ * scaled up to the original's size.
  *
- * What a chat model is sent is scaled down to Vision Max Pixels first
- * (`services/image-scaling.js`), placeholders included.
- *
- * The user is warned before placeholders are sent, once per set: hashes they
- * have agreed to send as placeholders are remembered for the session, and
- * only a placeholder not among them warns again.
- *
- * Status changes are announced with `EVENTS.IMAGES` so anything showing the
- * image can swap the placeholder for the original in place.
+ * Status changes are announced with `EVENTS.IMAGES`.
  */
 
-/**
- * Fallbacks for the Placeholder Width and Placeholder Max Pixels settings: a
- * placeholder starts this wide (never wider than the original), and is halved
- * in width until it holds at most this many pixels.
- */
 const DEFAULT_PLACEHOLDER_WIDTH = 64;
 const DEFAULT_PLACEHOLDER_MAX_PIXELS = 64 * 64;
-/**
- * Placeholders are lossy: their colours need only be close. WebP keeps
- * transparency; where a browser cannot encode it, a PNG with each colour
- * channel rounded to `PNG_LEVELS` levels compresses nearly as well.
- */
 const PLACEHOLDER_QUALITY = 0.5;
 const PNG_LEVELS = 16;
 
 const DEFAULT_CACHE_MB = 100;
 
-/** hash -> { blob, url }: originals held this session. */
 const originals = new Map();
-/** hash -> 'checking' | 'missing', for hashes with no original held. */
 const lookups = new Map();
-/** hash -> Promise of the cache lookup in flight. */
 const pendingLookups = new Map();
-/** hash -> Map<scaling key, data URL of the original, as sent>. */
 const wireOriginals = new Map();
-/** `${width}x${height}:${placeholder}` -> data URL of the upscaled placeholder. */
 const wirePlaceholders = new Map();
-/** Hashes the user has agreed to send as placeholders this session. */
 const acknowledged = new Set();
 
 function announce(hash) {
@@ -124,6 +99,11 @@ async function hashWith(algorithm, buffer) {
   return `${algorithm}-${await ALGORITHMS[algorithm].run(buffer)}`;
 }
 
+/** The hash an original's bytes are known by, with the preferred algorithm. */
+export function contentHash(buffer) {
+  return hashWith(preferredAlgorithm(), buffer);
+}
+
 /* ------------------------------------------------------------------ *
  * Holding originals
  * ------------------------------------------------------------------ */
@@ -147,7 +127,6 @@ function hold(hash, blob) {
 /** Keep `blob` as the original of `hash`: in memory now, and in the cache if it fits. */
 export function keepOriginal(hash, blob) {
   hold(hash, blob);
-  // Not awaited: the cache is a convenience, and fails soft.
   imageCache.putImage(hash, blob, cacheCapBytes());
   announce(hash);
 }
@@ -170,8 +149,7 @@ export function imageStatus(hash) {
 
 /**
  * The original's bytes, from memory or the cache, or null when only the
- * placeholder is left. A hash once found missing is not looked for again:
- * only a restore can bring it back, and that holds it in memory.
+ * placeholder is left.
  */
 export function originalBlob(hash) {
   const held = originals.get(hash);
@@ -185,7 +163,6 @@ export function originalBlob(hash) {
       (async () => {
         const blob = await imageCache.getImage(hash);
         pendingLookups.delete(hash);
-        // Restored while the cache was being read.
         if (originals.has(hash)) return originals.get(hash).blob;
         if (blob) hold(hash, blob);
         else lookups.set(hash, 'missing');
@@ -206,7 +183,6 @@ export function requestImage(hash) {
  * Placeholders
  * ------------------------------------------------------------------ */
 
-/** A configured positive whole number, else its fallback. */
 function positiveSetting(key, fallback) {
   const value = pickInteger(fallback, state.data.config[key], GLOBAL_SETTINGS[key].default);
   return value >= 1 ? value : fallback;
@@ -221,13 +197,9 @@ export function placeholderLimits() {
 }
 
 /**
- * The placeholder's pixel size for an original of `width` × `height`.
- *
- * It starts `limits.width` wide (or the original's width, if narrower) at the
- * original's aspect ratio, and while it holds more than `limits.maxPixels`,
- * its width is halved and its height worked out again. An image too tall to
- * fit even one pixel wide has its height cut to the budget; the viewer and
- * the wire use the original's size, so only the stored thumbnail is squashed.
+ * The placeholder's pixel size for an original of `width` × `height`: it
+ * starts `limits.width` wide at the original's aspect ratio, and its width is
+ * halved while it holds more than `limits.maxPixels`.
  */
 export function placeholderSize(width, height, limits = placeholderLimits()) {
   const { width: startWidth, maxPixels } = limits;
@@ -243,7 +215,6 @@ export function placeholderSize(width, height, limits = placeholderLimits()) {
   return { width: w, height: h };
 }
 
-/** Round every colour channel to `PNG_LEVELS` levels, so the PNG compresses. Alpha is kept. */
 function quantize(context, width, height) {
   const step = 255 / (PNG_LEVELS - 1);
   const image = context.getImageData(0, 0, width, height);
@@ -256,10 +227,6 @@ function quantize(context, width, height) {
   context.putImageData(image, 0, 0);
 }
 
-/**
- * Encode a drawn placeholder: lossy WebP where the browser can write it (it
- * hands back a PNG when it cannot), else a colour-reduced PNG.
- */
 function encodePlaceholder(canvas, context) {
   const webp = canvas.toDataURL('image/webp', PLACEHOLDER_QUALITY);
   if (webp.startsWith('data:image/webp')) return webp;
@@ -267,16 +234,19 @@ function encodePlaceholder(canvas, context) {
   return canvas.toDataURL('image/png');
 }
 
-/** The pixelated stand-in for a decoded image, as a data URL. */
-function placeholderOf(bitmap) {
-  const size = placeholderSize(bitmap.width, bitmap.height);
+/**
+ * A small stand-in for anything drawable (a decoded image, a video showing
+ * a frame) of `width` × `height`, as a data URL.
+ */
+export function placeholderFrom(source, width, height, limits = placeholderLimits()) {
+  const size = placeholderSize(width, height, limits);
   const canvas = document.createElement('canvas');
   canvas.width = size.width;
   canvas.height = size.height;
   const context = canvas.getContext('2d', { willReadFrequently: true });
   context.imageSmoothingEnabled = true;
   context.imageSmoothingQuality = 'high';
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  context.drawImage(source, 0, 0, canvas.width, canvas.height);
   return encodePlaceholder(canvas, context);
 }
 
@@ -311,13 +281,13 @@ export async function ingestImage(file, { name: givenName } = {}) {
   let record;
   try {
     record = normalizeAttachment({
-      hash: await hashWith(preferredAlgorithm(), buffer),
+      hash: await contentHash(buffer),
       name,
       type: file.type || 'image/png',
       width: bitmap.width,
       height: bitmap.height,
       size: file.size,
-      placeholder: placeholderOf(bitmap),
+      placeholder: placeholderFrom(bitmap, bitmap.width, bitmap.height),
     });
   } finally {
     bitmap.close?.();
@@ -346,13 +316,13 @@ export async function ingestImages(files) {
  * Restoring
  * ------------------------------------------------------------------ */
 
-/** Every hash, in any chat, whose original is not held right now. */
+/** Every image hash, in any chat, whose original is not held right now. */
 export function placeholderHashes() {
   const hashes = new Set();
   for (const chat of state.data.chats) {
     for (const message of chat.messages) {
       for (const attachment of allImagesOf(message)) {
-        if (!originals.has(attachment.hash)) hashes.add(attachment.hash);
+        if (isImage(attachment) && !originals.has(attachment.hash)) hashes.add(attachment.hash);
       }
     }
   }
@@ -360,11 +330,11 @@ export function placeholderHashes() {
 }
 
 /**
- * Which files are the originals of which targets. Each file is hashed with
- * every algorithm the targets were hashed with.
+ * Which files (those `accepts` takes) are the originals of which targets.
+ * Each file is hashed with every algorithm the targets were hashed with.
  * Resolves with `{ matches: Map<hash, File>, unmatched: File[] }`.
  */
-export async function matchImageFiles(files, targets) {
+export async function matchFiles(files, targets, accepts = isImageFile) {
   const wanted = new Set(targets);
   const algorithms = [...new Set([...wanted].map(algorithmOf))].filter(isAvailable);
   const matches = new Map();
@@ -372,7 +342,7 @@ export async function matchImageFiles(files, targets) {
 
   for (const file of files) {
     let hit = null;
-    if (isImageFile(file) && algorithms.length) {
+    if (accepts(file) && algorithms.length) {
       const buffer = await file.arrayBuffer();
       for (const algorithm of algorithms) {
         const hash = await hashWith(algorithm, buffer);
@@ -389,6 +359,10 @@ export async function matchImageFiles(files, targets) {
   return { matches, unmatched };
 }
 
+export function matchImageFiles(files, targets) {
+  return matchFiles(files, targets, isImageFile);
+}
+
 export function restoreOriginals(matches) {
   for (const [hash, file] of matches) keepOriginal(hash, file);
 }
@@ -397,10 +371,6 @@ export function restoreOriginals(matches) {
  * Sending
  * ------------------------------------------------------------------ */
 
-/**
- * The attachments a request built from `messages` would send as placeholders:
- * user images, and with Send Generated Images on, those the model made.
- */
 export async function missingImages(messages) {
   const generated = sendsGeneratedImages();
   const missing = [];
@@ -412,11 +382,6 @@ export async function missingImages(messages) {
   return missing;
 }
 
-/**
- * What a send must warn about: every attachment that would go out as a
- * placeholder (`missing`), and the hashes among them the user has not yet
- * agreed to send that way (`unconfirmed`). Nothing unconfirmed, no warning.
- */
 export async function placeholdersToConfirm(messages) {
   const missing = await missingImages(messages);
   const hashes = [...new Set(missing.map((attachment) => attachment.hash))];
@@ -427,7 +392,6 @@ export async function placeholdersToConfirm(messages) {
   };
 }
 
-/** Remember that these placeholders may be sent without asking again. */
 export function acknowledgePlaceholders(hashes) {
   for (const hash of hashes || []) acknowledged.add(hash);
 }
@@ -450,7 +414,6 @@ function dataURLBlob(url) {
   return new Blob([bytes], { type });
 }
 
-/** The original as a chat model is sent it: scaled to `scaling`, as a data URL. */
 async function originalDataURL(attachment, blob, scaling) {
   const key = scalingKey(scaling);
   let byScaling = wireOriginals.get(attachment.hash);
@@ -466,10 +429,6 @@ async function originalDataURL(attachment, blob, scaling) {
   return byScaling.get(key);
 }
 
-/**
- * The placeholder at `size` (the original's pixel size unless told
- * otherwise), blocks kept sharp.
- */
 async function upscaledPlaceholder(
   attachment,
   size = { width: attachment.width, height: attachment.height },
@@ -492,9 +451,9 @@ async function upscaledPlaceholder(
 }
 
 /**
- * The image to upload for an attachment (an edit's source): the original, or
- * with `allowPlaceholder`, the upscaled placeholder. Null when neither may be
- * used. Not scaled here: an edit scales its sources itself.
+ * The image to upload for an attachment (an edit's source, a video's
+ * reference): the original, or with `allowPlaceholder`, the upscaled
+ * placeholder. Null when neither may be used.
  */
 export async function uploadBlob(attachment, { allowPlaceholder = false } = {}) {
   const blob = await originalBlob(attachment.hash);
@@ -507,9 +466,7 @@ export async function uploadBlob(attachment, { allowPlaceholder = false } = {}) 
 
 /**
  * `Map<hash, data URL>` for every image a request built from `messages`
- * sends: user images, and with `generated`, those the model made. Each is
- * scaled down to Vision Max Pixels; a placeholder is drawn straight at that
- * size.
+ * sends, each scaled down to Vision Max Pixels.
  */
 export async function wireImages(messages, { generated = sendsGeneratedImages() } = {}) {
   const scaling = visionScaling();

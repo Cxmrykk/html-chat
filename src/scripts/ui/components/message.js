@@ -49,50 +49,25 @@ import {
 
 /**
  * A single message row: its markup and its in-place updates.
- *
- * A row's content is put in already typeset when it was typeset before
- * (`cachedEnhancement`); otherwise it goes in as plain HTML, and the HTML it
- * was built from is kept with the row (`bindRow`) until it is typeset, so the
- * result can be remembered for next time.
  */
 
 /** row -> the HTML its content was built from, until it is typeset. */
 const rawOfRow = new WeakMap();
 
-/**
- * Whether the turn that made this message (a thinking box or a preamble) is
- * still running. Its buttons are hidden until then: retrying or deleting it
- * would cut the transcript out from under the loop.
- */
 function isActive(message) {
   return Boolean(message?.active);
 }
 
-/**
- * Retrying resends and regenerates what comes after, so it means something
- * for the role that starts a turn, and for the model's finished work — a
- * thinking message with something in it, or a preamble — which the turn then
- * resumes.
- */
 export function isRetryable(message) {
   if (isPreamble(message)) return !isActive(message);
   if (message?.role === 'user') return true;
   return isThinking(message) && hasOutput(message) && !isActive(message);
 }
 
-/**
- * A thinking message with something in it is collapsed unless the user has
- * opened it. Anything without the flag (an import, say) counts as collapsed.
- */
 export function isCollapsed(message, { editing = false } = {}) {
   return isCollapsible(message) && !editing && message.collapsed !== false;
 }
 
-/**
- * The markdown for a thinking message, round by round: the reasoning (unless
- * left out), the text written alongside the calls, then every call with its
- * result and the images it made.
- */
 function thinkingMarkdown(message, includeReasoning) {
   return roundsOf(message)
     .map((round) => {
@@ -108,12 +83,6 @@ function thinkingMarkdown(message, includeReasoning) {
     .join('\n\n');
 }
 
-/**
- * The markdown for a message: its text followed by a note per image, or for a
- * thinking message its rounds. What "copy" and the transcript export use, so
- * they match the screen. `reasoning: false` leaves out the reasoning, keeping
- * only what the model was sent back.
- */
 export function messageMarkdown(message, { reasoning = true } = {}) {
   if (isThinking(message)) return thinkingMarkdown(message, reasoning);
   return [message?.content || '', ...attachmentsOf(message).map(attachmentNote)]
@@ -125,10 +94,6 @@ export function messageMarkdown(message, { reasoning = true } = {}) {
  * Shared pieces
  * ------------------------------------------------------------------ */
 
-/**
- * The row's buttons. While editing: save, cancel, select every block of the
- * message, and toggle wrapping in the composer.
- */
 function actionsHTML(message, editing) {
   const btn = (cmd, label, icon) =>
     `<button data-command="${cmd}" title="${label}" class="icon-btn">${icon}</button>`;
@@ -157,15 +122,11 @@ function actionsBarHTML(message, editing) {
   return `<div class="msg-actions-container"><div class="msg-actions">${actionsHTML(message, editing)}</div></div>`;
 }
 
-/** The role dropdown of an ordinary message. */
 function roleSelectHTML(message) {
   const options = roleOptionsFor(message);
-
-  // A single possible role gets plain text instead of a pointless dropdown.
   if (options.length === 1) {
     return `<span>${escapeHTML(options[0])}</span>`;
   }
-
   const optionsHTML = options
     .map((value) => {
       const selected = value === message.role ? ' selected' : '';
@@ -175,36 +136,20 @@ function roleSelectHTML(message) {
   return `<select class="role-select">${optionsHTML}</select>`;
 }
 
-/**
- * A counter that `ui/ticker.js` keeps current while a turn runs. It carries
- * the moment the wait began; the text rendered here is only its first frame.
- */
 function liveElapsedHTML(startedAt) {
   const seconds = (Date.now() - startedAt) / 1000;
   return `<span class="elapsed" data-started-at="${startedAt}">${escapeHTML(formatElapsed(seconds))}</span>`;
 }
 
-/** A finished duration: no timestamp, so the ticker leaves it alone. */
 function elapsedHTML(seconds) {
   return `<span class="elapsed">${escapeHTML(formatElapsed(seconds))}</span>`;
 }
 
-/**
- * A thinking message renders its rounds. Anything else renders its text as
- * markdown blocks, each traceable to its span of the source, which is what
- * lets an edit pick out part of the message by clicking it. Its images are
- * not part of the body: they render below it, in the attachments drop-down.
- */
 function bodyHTML(message) {
   if (isThinking(message)) return thinkingBodyHTML(message);
   return renderMarkdownBlocks(message?.content || '');
 }
 
-/**
- * The content node of a row: `{ html, raw }`. Already typeset when this body
- * was typeset before (`raw` is then undefined); otherwise plain, with `raw`
- * the HTML it holds.
- */
 function contentHTML(message) {
   const raw = bodyHTML(message);
   const enhanced = cachedEnhancement(raw);
@@ -231,12 +176,23 @@ function toolCallStatusIcon(status) {
   }
 }
 
-/** The right-hand side of a call's header: a live counter, a duration, or its fate. */
+/** Where a video job stands, e.g. "queued" or "42%". Empty for any other call. */
+function videoJobLabel(call) {
+  const job = call?.videoJob;
+  if (!job?.status) return '';
+  if (job.status === 'queued') return 'queued';
+  if (job.status === 'in_progress') return `${job.progress || 0}%`;
+  return '';
+}
+
 function callTimeHTML(call, status) {
   const took = Number.isFinite(call.seconds) ? elapsedHTML(call.seconds) : '';
   switch (status) {
-    case 'running':
-      return Number.isFinite(call.startedAt) ? liveElapsedHTML(call.startedAt) : '';
+    case 'running': {
+      const job = escapeHTML(videoJobLabel(call));
+      const live = Number.isFinite(call.startedAt) ? liveElapsedHTML(call.startedAt) : '';
+      return [job, live].filter(Boolean).join(' · ');
+    }
     case 'done':
       return took;
     case 'error':
@@ -246,13 +202,13 @@ function callTimeHTML(call, status) {
     case 'skipped':
       return 'not run';
     case 'interrupted':
-      return 'interrupted';
+      if (call.videoJob?.status === 'failed') return 'video failed';
+      return call.videoJob?.id ? `interrupted · ${escapeHTML(videoJobLabel(call) || 'resuming')}` : 'interrupted';
     default:
       return '';
   }
 }
 
-/** What an opened call shows: the code it ran (if any), then its result. */
 function toolCallBodyHTML(call, status) {
   const parts = [];
   const request = toolCallRequestMarkdown(call);
@@ -261,15 +217,12 @@ function toolCallBodyHTML(call, status) {
   if (typeof call.result === 'string') {
     parts.push(`<div class="tool-call-result">${renderMarkdown(call.result || '*Empty result.*')}</div>`);
   } else {
-    parts.push(`<p class="tool-call-note">${escapeHTML(callStatusNote(status))}</p>`);
+    const failure = call.videoJob?.error ? ` The video job failed: ${call.videoJob.error}` : '';
+    parts.push(`<p class="tool-call-note">${escapeHTML(callStatusNote(status) + failure)}</p>`);
   }
   return parts.join('');
 }
 
-/**
- * The images a call made, open or closed: they are what the call was for, so
- * they never hide behind its details. Never editable.
- */
 function toolCallImagesHTML(call) {
   const list = attachmentsOf(call);
   if (!list.length) return '';
@@ -279,12 +232,6 @@ function toolCallImagesHTML(call) {
   return `<div class="tool-call-images">${items}</div>`;
 }
 
-/**
- * One call: a header row reading what the call does (the first line of the
- * code, or of the image prompt), its status and its time. Clicking the header
- * opens the details; a closed call renders no details at all, but still
- * shows any images it made.
- */
 function toolCallHTML(call, key) {
   const status = callStatusOf(call);
   const collapsed = call.collapsed !== false;
@@ -320,12 +267,6 @@ function toolCallHTML(call, key) {
 
 const ROUND_NOTES = { stopped: 'Stopped here.', failed: 'Failed here.' };
 
-/**
- * One round: its reasoning, the text written alongside its calls, the calls,
- * and where the turn ended if it ended here. Calls are keyed by position in
- * the whole message (`"round.call"`), so an empty round renders nothing but
- * still keeps its place in the numbering.
- */
 function roundHTML(round, roundIndex) {
   if (!roundHasOutput(round)) return '';
 
@@ -353,7 +294,6 @@ function thinkingBodyHTML(message) {
   return roundsOf(message).map(roundHTML).join('');
 }
 
-/** Still counting: the wait began and has neither ended nor been cut off. */
 function isWaiting(message) {
   return (
     Number.isFinite(message.startedAt) && !Number.isFinite(message.seconds) && !message.outcome
@@ -362,11 +302,6 @@ function isWaiting(message) {
 
 const WAIT_OUTCOMES = { stopped: 'Stopped after', failed: 'Failed after' };
 
-/**
- * "Thinking... 2.4s" while waiting. Afterwards: "Thought for" when the model
- * reasoned, "Responded after" when it did not, or how the wait ended if no
- * reply ever came. Messages from before timing existed have no duration at all.
- */
 function thinkingLabelHTML(message) {
   if (isWaiting(message)) return `Thinking... ${liveElapsedHTML(message.startedAt)}`;
   if (message.outcome === 'interrupted') return 'Interrupted';
@@ -378,13 +313,6 @@ function thinkingLabelHTML(message) {
   return reasoned ? 'Thought' : 'Thinking';
 }
 
-/**
- * The thinking message. With anything in it — reasoning, text or calls — it
- * is a collapsible header that carries no content node until opened, so a
- * long reasoning trace costs nothing to render until someone asks for it.
- * Without anything it is a plain header with nothing to open. Its buttons
- * appear once it holds something and its turn is over.
- */
 function thinkingMarkup(message, index) {
   const expandable = isCollapsible(message);
   const collapsed = isCollapsed(message);
@@ -428,12 +356,6 @@ function thinkingMarkup(message, index) {
  * Preamble
  * ------------------------------------------------------------------ */
 
-/**
- * Text the model wrote before calling tools: drawn like a thinking box, with
- * "Assistant" as its header and its text always shown. Its buttons are a
- * thinking box's (retry, copy, fork, delete; no edit), and like a thinking
- * box's they appear once its turn is over.
- */
 function preambleMarkup(message, index) {
   const actions = isActive(message) ? '' : actionsBarHTML(message, false);
   const body = contentHTML(message);
@@ -452,10 +374,6 @@ function preambleMarkup(message, index) {
  * Public API
  * ------------------------------------------------------------------ */
 
-/**
- * A row's markup, `{ html, raw }`. Put the html in the document, then hand
- * the row and `raw` to `bindRow`, so typesetting it can be remembered.
- */
 export function messageMarkup(message, index, { editing = false } = {}) {
   if (isThinking(message)) return thinkingMarkup(message, index);
   if (isPreamble(message)) return preambleMarkup(message, index);
@@ -479,21 +397,15 @@ export function messageHTML(message, index, options) {
   return messageMarkup(message, index, options).html;
 }
 
-/** Remember what a freshly inserted row's content was built from. */
 export function bindRow(row, raw) {
   if (row && typeof raw === 'string') rawOfRow.set(row, raw);
 }
 
-/** Whether a row's math and code are done (or it has no content to do). */
 export function isRowEnhanced(row) {
   const content = row?.querySelector(':scope > .msg-content');
   return !content || content.hasAttribute(ENHANCED_ATTR);
 }
 
-/**
- * Typeset a row and set up its code blocks. Returns the blocks whose overlay
- * needs placing (`syncCodeOverlays`), so several rows can be measured at once.
- */
 export function enhanceRow(row) {
   const content = row?.querySelector(':scope > .msg-content');
   if (!content) return [];
@@ -517,15 +429,10 @@ export function mountMessage(container, message, index, options) {
   return element;
 }
 
-/** Whether a message currently has a row in the transcript. */
 export function hasMessageElement(index) {
   return Boolean(rowAt(index));
 }
 
-/**
- * Swap a message's content only, for streaming updates. A partial update
- * (`final: false`) is not typeset; the final one is.
- */
 export function updateMessageContent(index, message, { final = true } = {}) {
   const content = rowAt(index)?.querySelector(':scope > .msg-content');
   if (!content) return null;
@@ -551,18 +458,21 @@ export function updateMessageContent(index, message, { final = true } = {}) {
 }
 
 /**
- * Replace a whole message element (role change, entering/leaving edit mode).
- * Code blocks the user opened or closed keep that state in the new row, so
- * starting or ending an edit leaves the transcript looking exactly as it was.
+ * Replace a whole message element. Code blocks keep their open/closed state,
+ * and the new row starts at the old one's height: a row the browser has not
+ * laid out yet would otherwise count as its 160px placeholder for a moment
+ * (`content-visibility`), and the transcript would jump.
  */
 export function replaceMessage(message, index, options) {
   const existing = rowAt(index);
   if (!existing) return null;
 
   const codeState = codeCollapseState(existing);
+  const height = existing.offsetHeight;
 
   const { html, raw } = messageMarkup(message, index, options);
   const element = elementFrom(html);
+  if (height > 0) element.style.containIntrinsicSize = `auto ${height}px`;
   existing.replaceWith(element);
   bindRow(element, raw);
   syncCodeOverlays(enhanceRow(element));

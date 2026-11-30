@@ -15,47 +15,50 @@ import {
   withOverride,
   withoutModel,
 } from '../core/model-params.js';
-import { refreshModels, ensureActiveModel, imageModels } from './models.js';
+import { refreshModels, ensureActiveModel, imageModels, videoModels } from './models.js';
 import { trimImageCache } from './images.js';
+import { trimVideoCache } from './videos.js';
+import { syncVideoFrames } from './video-frames.js';
 
 /**
  * The global advanced settings, the per-model overrides of the LLM
  * parameters among them, and the hand-picked model lists.
  *
  * Every setting function takes an optional `model`. Without one (or for a
- * setting that is not per-model) it works on the global value, which is the
- * default for every model; with one it works on that model's override.
- *
- * No setting changes a chat's token or image counts (they depend on its
- * messages alone), so none of these recounts anything.
+ * setting that is not per-model) it works on the global value; with one it
+ * works on that model's override.
  */
 
 /** Settings that change what model discovery asks for, so the list is fetched again. */
 const DISCOVERY_KEYS = ['probeCapabilities'];
 /** Settings (and lists) that change which models the dropdown offers. */
-const MODEL_LIST_KEYS = ['extraModels', 'imageModels', 'modelFilterMode', 'modelFilterList'];
-/** Settings that change how much the image cache may hold. */
+const MODEL_LIST_KEYS = [
+  'extraModels',
+  'imageModels',
+  'videoModels',
+  'modelFilterMode',
+  'modelFilterList',
+];
 const IMAGE_CACHE_KEYS = ['imageCacheMB'];
-/**
- * Settings that change how the chat lists are drawn: the date groups, and
- * how many images each chat counts as sending.
- */
-const CHAT_LIST_KEYS = ['chatDateGroups', 'sendGeneratedImages'];
+const VIDEO_CACHE_KEYS = ['videoCacheMB'];
+/** Settings that change which video frames are attached. */
+const FRAME_KEYS = ['videoFirstFrame', 'videoLastFrame'];
+/** Settings that change how the chat lists are drawn. */
+const CHAT_LIST_KEYS = [
+  'chatDateGroups',
+  'sendGeneratedImages',
+  'showCountsWhileEditing',
+  'showGenerationSpeed',
+];
 
-/** Whether `key` is read and written as `model`'s override. */
 function isScoped(key, model) {
   return Boolean(model) && isPerModel(key);
 }
 
-/** Current stored global value for a key. */
 export function readSetting(key) {
   return state.data.config[key];
 }
 
-/**
- * The summary shown next to a setting in the list. For a model's override:
- * its value, "Not sent" for `none`, or what it inherits.
- */
 export function describeScopedSetting(key, model = null) {
   const config = state.data.config;
   const global = describeSetting(GLOBAL_SETTINGS, key, config[key]);
@@ -67,10 +70,6 @@ export function describeScopedSetting(key, model = null) {
   return describeSetting(GLOBAL_SETTINGS, key, override);
 }
 
-/**
- * Editor contents. Globally: the stored value, or the schema default when
- * unset. For a model: its override, or empty when it inherits.
- */
 export function readEditorValue(key, model = null) {
   const entry = GLOBAL_SETTINGS[key];
   if (!entry) return '';
@@ -85,17 +84,17 @@ export function readEditorValue(key, model = null) {
 }
 
 async function afterMutation(keys) {
-  // A model that is no longer offered (one just identified as an image
-  // model, or filtered out, say) must not stay selected.
-  if (keys.some((key) => MODEL_LIST_KEYS.includes(key))) ensureActiveModel();
+  const touches = (list) => keys.some((key) => list.includes(key));
+  if (touches(MODEL_LIST_KEYS)) ensureActiveModel();
   await persistConfig();
-  // Extra models change the dropdown.
   emit(EVENTS.MODELS);
-  // Not awaited: the dropdown shows its loading state meanwhile.
-  if (keys.some((key) => DISCOVERY_KEYS.includes(key))) refreshModels();
-  // Not awaited: a smaller cap evicts the oldest originals in the background.
-  if (keys.some((key) => IMAGE_CACHE_KEYS.includes(key))) trimImageCache();
-  if (keys.some((key) => CHAT_LIST_KEYS.includes(key))) emit(EVENTS.CHATS);
+  if (touches(DISCOVERY_KEYS)) refreshModels();
+  if (touches(IMAGE_CACHE_KEYS)) trimImageCache();
+  if (touches(VIDEO_CACHE_KEYS)) trimVideoCache();
+  if (touches(FRAME_KEYS)) {
+    syncVideoFrames().catch((error) => console.error('Could not extract video frames:', error));
+  }
+  if (touches(CHAT_LIST_KEYS)) emit(EVENTS.CHATS);
 }
 
 function setOverride(model, key, value) {
@@ -107,7 +106,6 @@ export async function saveSetting(key, rawValue, model = null) {
   const entry = GLOBAL_SETTINGS[key];
   if (!entry) return;
   if (isScoped(key, model)) {
-    // Blank removes the override: the model inherits the default again.
     setOverride(model, key, coerceOverride(rawValue, entry.type));
   } else {
     state.data.config[key] = coerceForStorage(rawValue, entry.type);
@@ -115,7 +113,6 @@ export async function saveSetting(key, rawValue, model = null) {
   await afterMutation([key]);
 }
 
-/** Flip an On/Off setting. */
 export async function toggleSetting(key) {
   const entry = GLOBAL_SETTINGS[key];
   if (!entry || entry.type !== 'boolean') return;
@@ -132,11 +129,6 @@ export async function resetSetting(key, model = null) {
   await afterMutation([key]);
 }
 
-/**
- * With a model: remove every override it has. Without one: reset every
- * global setting. Per-model overrides are kept either way for other models,
- * and the model lists are not settings, so they are kept too.
- */
 export async function resetAllSettings(model = null) {
   const config = state.data.config;
   if (model) {
@@ -154,35 +146,48 @@ export async function resetAllSettings(model = null) {
  * Model lists
  * ------------------------------------------------------------------ */
 
-/**
- * Mark `id` as an image model, or unmark it (Identify Image Models). An
- * unmarked model also leaves the tools' exclusions, so marking it again
- * allows it, like any new one.
- */
-export async function toggleImageModel(id) {
+/** Toggle `id` in the list under `listKey`; unmarking also clears it from `excludedKey`. */
+async function toggleMediaModel(id, listKey, excludedKey) {
   if (!id) return;
   const config = state.data.config;
-  const selected = modelNamesFrom(config.imageModels);
+  const selected = modelNamesFrom(config[listKey]);
   if (selected.includes(id)) {
-    config.imageModels = selected.filter((entry) => entry !== id);
-    config.imageToolExcluded = modelNamesFrom(config.imageToolExcluded).filter(
-      (entry) => entry !== id,
-    );
+    config[listKey] = selected.filter((entry) => entry !== id);
+    config[excludedKey] = modelNamesFrom(config[excludedKey]).filter((entry) => entry !== id);
   } else {
-    config.imageModels = [...selected, id];
+    config[listKey] = [...selected, id];
   }
-  await afterMutation(['imageModels']);
+  await afterMutation([listKey]);
+}
+
+async function toggleToolExclusion(id, known, excludedKey) {
+  if (!id || !known.includes(id)) return;
+  const config = state.data.config;
+  const excluded = modelNamesFrom(config[excludedKey]);
+  config[excludedKey] = excluded.includes(id)
+    ? excluded.filter((entry) => entry !== id)
+    : [...excluded, id];
+  await afterMutation([excludedKey]);
+}
+
+/** Mark `id` as an image model, or unmark it (Identify Image Models). */
+export function toggleImageModel(id) {
+  return toggleMediaModel(id, 'imageModels', 'imageToolExcluded');
 }
 
 /** Let the image tools use image model `id`, or stop them (Toggle Image Models). */
-export async function toggleImageToolModel(id) {
-  if (!id || !imageModels().includes(id)) return;
-  const config = state.data.config;
-  const excluded = modelNamesFrom(config.imageToolExcluded);
-  config.imageToolExcluded = excluded.includes(id)
-    ? excluded.filter((entry) => entry !== id)
-    : [...excluded, id];
-  await afterMutation(['imageToolExcluded']);
+export function toggleImageToolModel(id) {
+  return toggleToolExclusion(id, imageModels(), 'imageToolExcluded');
+}
+
+/** Mark `id` as a video model, or unmark it (Identify Video Models). */
+export function toggleVideoModel(id) {
+  return toggleMediaModel(id, 'videoModels', 'videoToolExcluded');
+}
+
+/** Let the video tools use video model `id`, or stop them (Toggle Video Models). */
+export function toggleVideoToolModel(id) {
+  return toggleToolExclusion(id, videoModels(), 'videoToolExcluded');
 }
 
 /** Add `id` to the model filter's list, or take it off (Filter Models). */
@@ -201,21 +206,18 @@ export async function toggleModelFilter(id) {
  * ------------------------------------------------------------------ */
 
 /** Save connection configuration options, and the sidebar's tool switches. */
-export async function saveConnectionConfig({ url, key, jsExecution, imageGeneration }) {
+export async function saveConnectionConfig({ url, key, jsExecution, imageGeneration, videoGeneration }) {
   Object.assign(state.data.config, {
     url,
     key,
     jsExecution: Boolean(jsExecution),
     imageGeneration: Boolean(imageGeneration),
+    videoGeneration: Boolean(videoGeneration),
   });
   await persistConfig();
   emit(EVENTS.SESSION);
 }
 
-/**
- * A different model may take different tools and reasoning levels, so the
- * dropdown's description follows it.
- */
 export function setActiveModel(model) {
   state.data.config.lastModel = model;
   emit(EVENTS.MODELS);

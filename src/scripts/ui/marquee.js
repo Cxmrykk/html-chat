@@ -2,33 +2,26 @@
  * Single-line labels that scroll, one character at a time, when they do not
  * fit their box.
  *
- * A label that fits is shown as it is and costs nothing. One that does not is
- * cut to the available width and ended with an ellipsis; every `STEP_MS` the
- * start moves one character on, until the rest of the text fits, then it
- * pauses for `END_PAUSE_MS` and starts again from the beginning.
+ * A label that fits is shown as it is. One that does not is cut to the
+ * available width and ended with an ellipsis; every `STEP_MS` the start
+ * moves one character on, until the rest fits, then it pauses for
+ * `END_PAUSE_MS` and starts again.
  *
- * Text is measured on a canvas with the element's own font rather than read
- * back from layout, and the ellipsis is written into the text itself, because
- * a native `<select>` does not reliably honour `text-overflow`. Whatever is
- * measured against must therefore never be sized by the text written into it,
- * or a shorter label would shrink its own box and collapse: a select is given
- * an explicit width from its full option labels, and a text element must be
- * stretched by its container (see `.marquee-label` in `styles/layout.css`).
+ * Text is measured on a canvas with the element's own font, and the ellipsis
+ * is written into the text itself. Whatever is measured against must never
+ * be sized by the text written into it: a select is given an explicit width,
+ * and a text element must be stretched by its container.
  *
- * A ResizeObserver re-measures whenever an element changes size, which also
- * covers it being hidden (nothing is animated at zero width) and shown again.
- * With `prefers-reduced-motion`, labels are truncated but never move.
+ * Labels that are rebuilt often (the chat list) leave old elements behind;
+ * `pruneMarquees` lets go of every one no longer in the document.
  */
 
 const STEP_MS = 250;
 const END_PAUSE_MS = 1500;
 const ELLIPSIS = '…';
-/** Canvas and layout measurements can disagree by a fraction of a pixel. */
 const SAFETY_PX = 1;
-/** Room a native select keeps for its dropdown arrow, beyond its padding. */
 const SELECT_ARROW_PX = 28;
 
-/** element -> { element, full, chars, offset, atEnd, paused, timer, write, available } */
 const entries = new Map();
 const wiredSelects = new WeakSet();
 let context = null;
@@ -53,15 +46,10 @@ function measure(text, font) {
   return context.measureText(text).width;
 }
 
-/**
- * The text from character `offset` on, cut to `width` with an ellipsis if it
- * does not fit. `end` is true when the rest of the text fits whole.
- */
 function fitFrom(chars, offset, width, font) {
   const rest = chars.slice(offset).join('');
   if (measure(rest, font) <= width) return { text: rest, end: true };
 
-  // The most characters that still fit alongside the ellipsis.
   let low = 0;
   let high = chars.length - offset;
   while (low < high) {
@@ -82,6 +70,13 @@ function forget(entry) {
   stop(entry);
   entries.delete(entry.element);
   observer?.unobserve(entry.element);
+}
+
+/** Stop tracking every element that has left the document. */
+export function pruneMarquees() {
+  for (const entry of [...entries.values()]) {
+    if (!entry.element.isConnected) forget(entry);
+  }
 }
 
 function schedule(entry, delay) {
@@ -105,7 +100,6 @@ function render(entry) {
   const width = entry.available() - SAFETY_PX;
   const font = fontOf(entry.element);
 
-  // Hidden, paused, or simply fits: the whole text, standing still.
   if (entry.paused || width <= 0 || measure(entry.full, font) <= width) {
     entry.offset = 0;
     entry.atEnd = false;
@@ -135,10 +129,6 @@ function observe(element) {
   observer.observe(element);
 }
 
-/**
- * Start (or update) tracking an element. The same text keeps its scroll
- * position, so re-rendering an unchanged label does not restart it.
- */
 function track(element, full, write, available) {
   let entry = entries.get(element);
   if (!entry) {
@@ -172,10 +162,6 @@ function track(element, full, write, available) {
  * Text elements
  * ------------------------------------------------------------------ */
 
-/**
- * Show `text` in `element` on one line, scrolling it if it does not fit. The
- * element's width must come from its container, not from its text.
- */
 export function setMarqueeText(element, text) {
   if (!element) return;
   const full = String(text ?? '');
@@ -196,10 +182,6 @@ export function setMarqueeText(element, text) {
  * Native selects
  * ------------------------------------------------------------------ */
 
-/**
- * Width from the full labels, never from the text currently written into the
- * selected option. CSS may still cap or shrink it.
- */
 function sizeSelect(select, options) {
   const style = getComputedStyle(select);
   const font = fontOf(select);
@@ -223,17 +205,11 @@ function setPaused(element, paused) {
   render(entry);
 }
 
-/**
- * While the dropdown may be open, the selected option shows its full name, so
- * the list never offers a truncated entry. Scrolling resumes once a choice is
- * made or focus leaves.
- */
 function wireSelect(select) {
   if (wiredSelects.has(select)) return;
   wiredSelects.add(select);
 
   select.addEventListener('focus', () => setPaused(select, true));
-  // A second click on a select that already has focus opens it again.
   select.addEventListener('pointerdown', () => {
     if (document.activeElement === select) setPaused(select, true);
   });
@@ -241,16 +217,10 @@ function wireSelect(select) {
   select.addEventListener('change', () => {
     const entry = entries.get(select);
     if (entry) entry.paused = false;
-    // A different option is selected now: restore the old one, scroll the new.
     syncSelectMarquee(select);
   });
 }
 
-/**
- * Bring a select's marquee up to date. Call it after its options or its value
- * change. Each option's full label is kept in `data-label`; only the selected
- * one is ever shortened.
- */
 export function syncSelectMarquee(select) {
   if (!select) return;
   wireSelect(select);
