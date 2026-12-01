@@ -12,7 +12,6 @@ import {
   toolCallRequestMarkdown,
   toolCallMarkdown,
   callStatusOf,
-  callStatusNote,
 } from '../../core/tools.js';
 import { attachmentsOf, attachmentNote } from '../../core/attachments.js';
 import {
@@ -209,16 +208,20 @@ function callTimeHTML(call, status) {
   }
 }
 
-function toolCallBodyHTML(call, status) {
+/**
+ * What an opened call shows: its request and its result. A call with no
+ * result shows nothing more, since its header already says where it stands;
+ * only a failed video job adds the error it reported.
+ */
+function toolCallBodyHTML(call) {
   const parts = [];
   const request = toolCallRequestMarkdown(call);
   if (request) parts.push(`<div class="tool-call-request">${renderMarkdown(request)}</div>`);
 
   if (typeof call.result === 'string') {
     parts.push(`<div class="tool-call-result">${renderMarkdown(call.result || '*Empty result.*')}</div>`);
-  } else {
-    const failure = call.videoJob?.error ? ` The video job failed: ${call.videoJob.error}` : '';
-    parts.push(`<p class="tool-call-note">${escapeHTML(callStatusNote(status) + failure)}</p>`);
+  } else if (call.videoJob?.error) {
+    parts.push(`<p class="tool-call-note">${escapeHTML(`The video job failed: ${call.videoJob.error}`)}</p>`);
   }
   return parts.join('');
 }
@@ -251,7 +254,8 @@ function toolCallHTML(call, key) {
       ${collapsed ? ICON_CHEVRON_DOWN : ICON_CHEVRON_UP}
     </button>`;
 
-  const body = collapsed ? '' : `<div class="tool-call-body">${toolCallBodyHTML(call, status)}</div>`;
+  const details = collapsed ? '' : toolCallBodyHTML(call);
+  const body = details ? `<div class="tool-call-body">${details}</div>` : '';
 
   return `
     <div class="tool-call status-${status}${collapsed ? ' collapsed' : ''}" data-call="${escapeHTML(key)}">

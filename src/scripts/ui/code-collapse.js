@@ -4,7 +4,13 @@ import { ICON_CHEVRON_DOWN } from './icons.js';
  * Collapsible code blocks: marking long ones, their fade overlay, and opening
  * or closing them without the code jumping on screen.
  *
- * A collapsed block is a scroll container of its own, `--preview-lines` tall.
+ * A collapsed block is a scroll container of its own, `--preview-lines` tall,
+ * but the user cannot scroll it: it shows no scrollbars, a wheel or touch
+ * over it scrolls the transcript instead, and anything else that scrolls it
+ * (dragging a text selection, say) is put back at once (`holdPreviewScroll`).
+ * Only opening and closing it decide which lines the preview shows; where
+ * they left it is kept on the block (`data-preview-top`, `-left`).
+ *
  * Its "origin" is where the top of its code sits on screen: the block's top
  * minus how far it is scrolled.
  *
@@ -33,7 +39,7 @@ import { ICON_CHEVRON_DOWN } from './icons.js';
  * The fade over a collapsed block cannot live inside it, or it would scroll
  * away with the code, so each collapsible `<pre>` is wrapped in a frame that
  * holds the overlay beside it. The overlay is pinned to the preview's bottom
- * edge, clear of its scrollbars, and fades out once the last line is in view.
+ * edge, and fades out once the last line is in view.
  *
  * Setting blocks up never measures anything: `setupCollapsibleCode` hands back
  * the blocks whose overlay needs placing, and `syncCodeOverlays` measures all
@@ -44,14 +50,8 @@ import { ICON_CHEVRON_DOWN } from './icons.js';
 const FRAME_CLASS = 'code-collapse-frame';
 const OVERLAY_CLASS = 'code-collapse-overlay';
 
-/** A click this soon after scrolling a preview ended the scroll, and does not toggle. */
-const SCROLL_GRACE_MS = 150;
-
 /** Measurements disagree by fractions of a pixel; this much past a limit still fits. */
 const FIT_TOLERANCE_PX = 0.5;
-
-/** pre -> when the user last scrolled it by wheel or touch. */
-const lastUserScroll = new WeakMap();
 
 /** Toggles whose frames are still settling; anchoring returns when none are. */
 let anchoringHolds = 0;
@@ -86,6 +86,18 @@ function wrap(pre) {
   return overlay;
 }
 
+/** Forget where the preview was left. */
+function unpinPreview(pre) {
+  delete pre.dataset.previewTop;
+  delete pre.dataset.previewLeft;
+}
+
+/** Remember where the preview shows its code: the only place it may be scrolled to. */
+function pinPreview(pre, top = pre.scrollTop, left = pre.scrollLeft) {
+  pre.dataset.previewTop = String(top);
+  pre.dataset.previewLeft = String(left);
+}
+
 /** A block no longer long enough to collapse: back to a plain `<pre>`. */
 function unwrap(pre) {
   const frame = frameOf(pre);
@@ -93,6 +105,7 @@ function unwrap(pre) {
   pre.classList.remove('collapsible-code', 'collapsed');
   pre.removeAttribute('data-collapsible');
   delete pre.dataset.openedAt;
+  unpinPreview(pre);
   pre.style.removeProperty('--preview-lines');
 }
 
@@ -112,9 +125,9 @@ function setStyle(element, property, value) {
 }
 
 /**
- * Bring the overlays of `pres` up to date: pinned inside each block's borders
- * and clear of its scrollbars, and faded out once the preview shows its last
- * line. Every block is measured first, then every overlay written.
+ * Bring the overlays of `pres` up to date: pinned inside each block's borders,
+ * and faded out once the preview shows its last line. Every block is measured
+ * first, then every overlay written.
  */
 export function syncCodeOverlays(pres) {
   const plans = [];
@@ -129,7 +142,7 @@ export function syncCodeOverlays(pres) {
       overlay,
       atEnd: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 1,
       left: pre.clientLeft,
-      // Border plus scrollbar on the right and at the bottom.
+      // Border (and any scrollbar) on the right and at the bottom.
       right: Math.max(0, pre.offsetWidth - pre.clientWidth - pre.clientLeft),
       bottom: Math.max(0, pre.offsetHeight - pre.clientHeight - pre.clientTop),
     });
@@ -149,6 +162,18 @@ export function syncCodeOverlays(pres) {
 /** One block's overlay; see `syncCodeOverlays`. */
 export function syncCodeOverlay(pre) {
   syncCodeOverlays([pre]);
+}
+
+/**
+ * Put a collapsed preview back where opening and closing left it, if
+ * anything else scrolled it. Called on every scroll of a collapsible block.
+ */
+export function holdPreviewScroll(pre) {
+  if (!pre?.classList.contains('collapsed')) return;
+  const top = Number(pre.dataset.previewTop) || 0;
+  const left = Number(pre.dataset.previewLeft) || 0;
+  if (Math.abs(pre.scrollTop - top) >= 1) pre.scrollTop = top;
+  if (Math.abs(pre.scrollLeft - left) >= 1) pre.scrollLeft = left;
 }
 
 /**
@@ -228,6 +253,7 @@ function expand(pre, scroller) {
   const before = originOf(pre);
   pre.dataset.openedAt = String(pre.scrollTop);
   pre.classList.remove('collapsed');
+  unpinPreview(pre);
   pre.scrollTop = 0;
   if (scroller) scroller.scrollTop += originOf(pre) - before;
 }
@@ -285,6 +311,7 @@ function collapse(pre, scroller, clientY) {
 
   if (!scroller) {
     pre.scrollTop = intended.scroll;
+    pinPreview(pre);
     return;
   }
 
@@ -296,6 +323,7 @@ function collapse(pre, scroller, clientY) {
 
   if (needed >= -FIT_TOLERANCE_PX && needed <= limit + FIT_TOLERANCE_PX) {
     pre.scrollTop = intended.scroll;
+    pinPreview(pre);
     scroller.scrollTop = needed;
     return;
   }
@@ -305,6 +333,7 @@ function collapse(pre, scroller, clientY) {
   // code's origin stays still and nothing inside it moves.
   scroller.scrollTop = Math.min(limit, Math.max(0, needed));
   pre.scrollTop = clamp(pre.getBoundingClientRect().top - before);
+  pinPreview(pre);
 }
 
 /**
@@ -326,19 +355,10 @@ export function toggleCodeBlock(pre, { clientY = null } = {}) {
  * Telling a click from a scroll
  * ------------------------------------------------------------------ */
 
-/** Record a wheel or touch scroll aimed at a collapsed preview. */
-export function noteCodeScrollGesture(target) {
-  const pre = target instanceof Element ? target.closest('pre.collapsible-code.collapsed') : null;
-  if (pre) lastUserScroll.set(pre, performance.now());
-}
-
-/** Whether the user scrolled this preview a moment ago. */
-export function scrolledJustNow(pre) {
-  const at = lastUserScroll.get(pre);
-  return at !== undefined && performance.now() - at < SCROLL_GRACE_MS;
-}
-
-/** Whether a pointer event landed on the block's own scrollbar (or right/bottom border). */
+/**
+ * Whether a pointer event landed on the block's own scrollbar (or right/bottom
+ * border). Only an expanded block has one: it may scroll sideways.
+ */
 export function isOnScrollbar(pre, event) {
   const rect = pre.getBoundingClientRect();
   const x = event.clientX - rect.left - pre.clientLeft;
@@ -397,8 +417,12 @@ export function restoreCodeCollapseState(element, saved) {
     } else {
       delete pre.dataset.openedAt;
     }
-    pre.scrollTop = entry.collapsed ? entry.scrollTop : 0;
-    pre.scrollLeft = entry.scrollLeft || 0;
+    const top = entry.collapsed ? entry.scrollTop : 0;
+    const left = entry.scrollLeft || 0;
+    pre.scrollTop = top;
+    pre.scrollLeft = left;
+    if (entry.collapsed) pinPreview(pre, top, left);
+    else unpinPreview(pre);
     touched.push(pre);
   }
   syncCodeOverlays(touched);

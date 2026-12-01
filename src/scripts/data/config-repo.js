@@ -44,7 +44,8 @@ const BASE_CONFIG = {
  * chat list now always fills the sidebar, so its height limit is gone too.
  * Image models can no longer be chatted with directly, so the switch that
  * offered them in the dropdown, and the parameters sent with those requests,
- * are gone as well.
+ * are gone as well. Generated videos are no longer trimmed, so Auto-Trim and
+ * its tolerance are gone.
  */
 const RETIRED_FIELDS = [
   'godModePrompt',
@@ -65,6 +66,8 @@ const RETIRED_FIELDS = [
   'maxVisibleChats',
   'imageModelsInChat',
   'imageParams',
+  'autoTrimVideo',
+  'autoTrimTolerance',
 ];
 
 /**

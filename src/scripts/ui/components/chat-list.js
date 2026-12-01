@@ -1,4 +1,4 @@
-import { $, setHidden } from '../dom.js';
+import { $ } from '../dom.js';
 import { state, chatStatsOf } from '../../store/state.js';
 import { escapeHTML } from '../../core/format.js';
 import { pickBoolean } from '../../core/values.js';
@@ -13,7 +13,7 @@ import {
   chatPreview,
 } from '../../core/chat-summary.js';
 import { sendsGeneratedImages } from '../../services/images.js';
-import { generationSpeed, speedShown } from '../../services/speed.js';
+import { generationSpeed, speedShown, isMeasuringSpeed } from '../../services/speed.js';
 import { setMarqueeText, pruneMarquees } from '../marquee.js';
 import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '../icons.js';
 
@@ -26,8 +26,10 @@ import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '..
  * until another chat is opened or a message is sent. The open chat's counts
  * include what is typed in the composer and the images waiting there.
  *
- * A label that does not fit scrolls (`ui/marquee.js`). While the model
- * writes, its speed follows the label (Generation Speed). Everything is grey
+ * While a chat is processing a reply, its label is replaced by how fast the
+ * model writes (Generation Speed), for the whole turn.
+ *
+ * A label that does not fit scrolls (`ui/marquee.js`). Everything is grey
  * but a named chat's name; the open chat is in the full text colour.
  *
  * With Chat Date Groups on, the chats sit under foldable date headings; a
@@ -104,17 +106,19 @@ function revealsCounts(chat) {
   return state.session.revealStatsChatId === chat.id && setting('showCountsWhileEditing');
 }
 
+/** The speed while the chat processes a reply, e.g. "42.3 t/s", or ''. */
+function speedLabel(chat) {
+  if (!speedShown() || !isMeasuringSpeed(chat.id)) return '';
+  return `${(generationSpeed(chat.id) ?? 0).toFixed(1)} t/s`;
+}
+
 /** What the label reads, and whether it is a name. */
 function labelOf(chat, summary) {
+  const speed = speedLabel(chat);
+  if (speed) return { text: speed, isName: false };
   const name = chatName(chat);
   if (name && !revealsCounts(chat)) return { text: name, isName: true };
   return { text: summary.label, isName: false };
-}
-
-function speedLabel(chat) {
-  if (!speedShown()) return '';
-  const tps = generationSpeed(chat.id);
-  return tps === null ? '' : `${tps.toFixed(1)} t/s`;
 }
 
 function chatItemHTML(chat) {
@@ -127,13 +131,12 @@ function chatItemHTML(chat) {
     <div class="${classes.join(' ')}" data-id="${id}">
       <div class="chat-item-title" data-command="chat.open">
         <span class="chat-label"></span>
-        <span class="chat-speed hidden"></span>
       </div>
       ${chatActionsHTML(chat)}
     </div>`;
 }
 
-/** Write a chat's label, speed and tooltip into its item. */
+/** Write a chat's label and tooltip into its item. */
 function paintItem(element, chat, generated = sendsGeneratedImages()) {
   const summary = summaryOf(chat, generated);
   const { text, isName } = labelOf(chat, summary);
@@ -142,13 +145,6 @@ function paintItem(element, chat, generated = sendsGeneratedImages()) {
   if (label) {
     label.classList.toggle('is-name', isName);
     setMarqueeText(label, text);
-  }
-
-  const speed = element.querySelector('.chat-speed');
-  if (speed) {
-    const value = speedLabel(chat);
-    setHidden(speed, !value);
-    if (speed.textContent !== value) speed.textContent = value;
   }
 
   const title = element.querySelector('.chat-item-title');
@@ -204,8 +200,8 @@ export function renderChatList() {
 }
 
 /**
- * Bring a chat's label, speed and tooltip up to date, in place: in the
- * sidebar, and its counts on the chats page when it is open.
+ * Bring a chat's label and tooltip up to date, in place: in the sidebar,
+ * and its counts on the chats page when it is open.
  */
 export function updateChatStats(id) {
   if (!id) return;

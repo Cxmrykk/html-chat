@@ -273,7 +273,7 @@ export const GLOBAL_SETTINGS = {
     type: 'number',
     default: '4194304',
     tooltip:
-      'Images sent to a chat model to look at (pasted images, and generated ones with Send Generated Images on) that hold more than this many pixels (width × height) are scaled down to fit, keeping their aspect ratio. ' +
+      'Images sent to a chat model to look at (pasted images, and generated ones and video frames with Send Generated Images on) that hold more than this many pixels (width × height) are scaled down to fit, keeping their aspect ratio. ' +
       '0 sends them at full size. This limits only the copy sent to the API: the image kept locally stays at full size. Image edits use Edit Max Pixels instead.',
     display: showScaleBudget,
   },
@@ -288,12 +288,13 @@ export const GLOBAL_SETTINGS = {
   },
   sendGeneratedImages: {
     label: 'Send Generated Images',
-    category: 'Image Generation',
+    category: 'Images',
     type: 'boolean',
     default: 'false',
     tooltip:
-      'Send the images the image tools made (and video frames, when attached) back to the model, in a user message right after the tool results, so it can check them and adjust. ' +
-      'Off, a tool result carries only the images’ ids and sizes. The model must accept images: one that does not ends the turn with an error. ' +
+      'Send what the tools made back to the model, in a user message right after the tool results, so it can check it and adjust: ' +
+      'the images the image tools made, and the frames attached to the videos the video tools made (Attach First Frame, Attach Last Frame). Videos themselves are never sent. ' +
+      'Off, a tool result carries only ids and sizes. The model must accept images: one that does not ends the turn with an error. ' +
       'The image count beside each chat follows this. Click to switch.',
     display: showOnOff,
   },
@@ -365,33 +366,13 @@ export const GLOBAL_SETTINGS = {
       'fill it (cropping what overflows), fit it inside (letterboxing), or stretch it. Off sends it as it is. Only the copy sent is scaled.',
     display: showOption,
   },
-  autoTrimVideo: {
-    label: 'Auto-Trim Generated Videos',
-    category: 'Video Generation',
-    type: 'boolean',
-    default: 'true',
-    tooltip:
-      'When a video tool asks for a length and the video model returns a slightly longer video, trim it to the requested length. ' +
-      'Trimming is lossless: playback, the shown length and the last frame end there, and the file itself is kept whole (a download is the full file). ' +
-      'A video longer than Auto-Trim Tolerance allows, or shorter, is left as it is. Either way the model is told. Click to switch.',
-    display: showOnOff,
-  },
-  autoTrimTolerance: {
-    label: 'Auto-Trim Tolerance (%)',
-    category: 'Video Generation',
-    type: 'number',
-    default: '10',
-    tooltip:
-      'How much longer, in percent of the requested length, a generated video may be and still be auto-trimmed. 10 allows up to 10% longer.',
-    display: showPercent,
-  },
   videoFirstFrame: {
     label: 'Attach First Frame',
     category: 'Video Generation',
     type: 'boolean',
     default: 'false',
     tooltip:
-      'Attach each video’s first frame as an image beside it, so it can be edited or sent back like any generated image. ' +
+      'Attach each video’s first frame as an image beside it, so it can be edited or sent back like any generated image (Send Generated Images). ' +
       'Frames are extracted from the stored video, so switching this updates the open chat at once, without running anything again. Click to switch.',
     display: showOnOff,
   },
@@ -400,8 +381,7 @@ export const GLOBAL_SETTINGS = {
     category: 'Video Generation',
     type: 'boolean',
     default: 'false',
-    tooltip:
-      'Attach each video’s last frame (where it was trimmed, if it was) as an image beside it, as Attach First Frame does. Click to switch.',
+    tooltip: 'Attach each video’s last frame as an image beside it, as Attach First Frame does. Click to switch.',
     display: showOnOff,
   },
   autoPurgeDays: {
@@ -450,7 +430,8 @@ export const GLOBAL_SETTINGS = {
     type: 'boolean',
     default: 'true',
     tooltip:
-      'While the model writes text (its reasoning, its answer, or a tool call), show how fast beside the chat in the sidebar, in estimated tokens per second, updated every 3 seconds. Click to switch.',
+      'While a chat is processing a reply (thinking, writing, running tools), show how fast the model writes in place of its name or counts in the sidebar, in estimated tokens per second, updated every second. ' +
+      'Between requests and while tools run, the last speed measured stays. Click to switch.',
     display: showOnOff,
   },
   collapseThinking: {

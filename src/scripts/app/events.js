@@ -7,8 +7,7 @@ import { trimScrollSlack } from '../ui/views/chat-view.js';
 import {
   toggleCodeBlock,
   syncCodeOverlay,
-  noteCodeScrollGesture,
-  scrolledJustNow,
+  holdPreviewScroll,
   isOnScrollbar,
 } from '../ui/code-collapse.js';
 import { isImageFile } from '../services/images.js';
@@ -154,9 +153,9 @@ function installEditSelection() {
  * edited: there a click picks the block to edit, and the view must stay
  * exactly as it was.
  *
- * A collapsed block scrolls on its own, so a click is not a toggle when it
- * lands on the block's scrollbar, or comes right after a wheel or touch
- * scroll of it (a trackpad tap that only stopped the scroll).
+ * A collapsed block cannot be scrolled by the user, so every click on it is
+ * a toggle. An expanded block may scroll sideways: a click on its scrollbar
+ * is not a toggle.
  */
 function installCodeCollapseDelegation() {
   document.addEventListener('click', (event) => {
@@ -169,22 +168,19 @@ function installCodeCollapseDelegation() {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.toString().trim() !== '') return;
 
-    if (isOnScrollbar(pre, event) || scrolledJustNow(pre)) return;
+    if (isOnScrollbar(pre, event)) return;
 
     toggleCodeBlock(pre, { clientY: event.clientY });
   });
-
-  const noteGesture = (event) => noteCodeScrollGesture(event.target);
-  document.addEventListener('wheel', noteGesture, { passive: true });
-  document.addEventListener('touchmove', noteGesture, { passive: true });
 }
 
 /**
- * `scroll` does not bubble, so it is caught on the way down. It keeps a code
- * preview's fade in step with how far it is scrolled, remembers how far the
- * opened image is scrolled, so a redraw can give it back, and lets go of
- * any slack the transcript was given to keep a header still once it is out
- * of view (`ui/views/chat-view.js`).
+ * `scroll` does not bubble, so it is caught on the way down. It puts a
+ * collapsed code preview back if anything but opening and closing scrolled
+ * it, and keeps its fade in step; remembers how far the opened image is
+ * scrolled, so a redraw can give it back; and lets go of any slack the
+ * transcript was given to keep a header still once it is out of view
+ * (`ui/views/chat-view.js`).
  */
 function installScrollTracking() {
   document.addEventListener(
@@ -193,28 +189,10 @@ function installScrollTracking() {
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (target.id === 'chat-container') trimScrollSlack();
-      else if (target.matches('pre.collapsible-code')) syncCodeOverlay(target);
-      else if (target.matches('.attachment-viewer')) rememberExpandedScroll(target);
-    },
-    { capture: true, passive: true },
-  );
-}
-
-/**
- * A trimmed video (`data-trim-end`, Auto-Trim) stops where it was trimmed,
- * whether or not the browser honours the media fragment in its URL.
- * `timeupdate` does not bubble, so it is caught on the way down.
- */
-function installVideoTrim() {
-  document.addEventListener(
-    'timeupdate',
-    (event) => {
-      const video = event.target;
-      if (!(video instanceof HTMLVideoElement)) return;
-      const end = Number(video.dataset.trimEnd);
-      if (!(end > 0) || video.currentTime < end) return;
-      video.pause();
-      video.currentTime = end;
+      else if (target.matches('pre.collapsible-code')) {
+        holdPreviewScroll(target);
+        syncCodeOverlay(target);
+      } else if (target.matches('.attachment-viewer')) rememberExpandedScroll(target);
     },
     { capture: true, passive: true },
   );
@@ -455,7 +433,6 @@ export function installEventHandlers() {
   installEditSelection();
   installCodeCollapseDelegation();
   installScrollTracking();
-  installVideoTrim();
   installCopyAffordances();
   installAttachmentInput();
   installModifierTracking();

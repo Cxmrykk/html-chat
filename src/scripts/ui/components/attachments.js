@@ -24,14 +24,13 @@ import {
  *
  * A click opens one (`attachments.expand`): an image across the whole area,
  * scrolling vertically when tall; a video as a player at its own aspect
- * ratio. X closes it; download and copy (images only) sit top-right; for a
- * placeholder, a restore button comes first.
+ * ratio. In the grid a video shows only its thumbnail. X closes it; download
+ * and copy (images only) sit top-right; for a placeholder, a restore button
+ * comes first.
  *
  * Which one is open is session state, so after any render `syncExpandedImage`
  * finds it again by position and hash.
  */
-
-const ICON_PLAY = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="icon" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>`;
 
 /** The figure currently shown open, if any. */
 let openFigure = null;
@@ -86,8 +85,8 @@ function captionHTML(attachment, missing) {
 }
 
 /**
- * One video: its thumbnail with a play mark in the grid, and once opened,
- * a player (when its original is stored). A trimmed video stops at its trim.
+ * One video: its thumbnail in the grid, and once opened, a player (when its
+ * original is stored).
  */
 function videoItemHTML(attachment, at, { editing, count }) {
   let url = videoUrlFor(attachment.hash);
@@ -104,11 +103,10 @@ function videoItemHTML(attachment, at, { editing, count }) {
       alt="${escapeHTML(attachment.name)}" style="${ratio}" draggable="false"
       data-command="attachments.expand" title="${escapeHTML(hint)}">`;
 
-  const trim = attachment.trimEnd;
   const player = url
-    ? `<video class="attachment-video" src="${escapeHTML(url + (trim ? `#t=0,${trim}` : ''))}"
+    ? `<video class="attachment-video" src="${escapeHTML(url)}"
         poster="${escapeHTML(attachment.placeholder)}" style="${ratio}" controls playsinline
-        preload="none"${trim ? ` data-trim-end="${trim}"` : ''}></video>`
+        preload="none"></video>`
     : '';
 
   const classes = ['attachment', 'is-video'];
@@ -121,7 +119,6 @@ function videoItemHTML(attachment, at, { editing, count }) {
             data-hash="${escapeHTML(attachment.hash)}">
       <div class="attachment-frame">
         <div class="attachment-viewer">${poster}${player}</div>
-        <span class="attachment-play" aria-hidden="true">${ICON_PLAY}</span>
         ${editing ? editActionsHTML(at, count) : ''}
         ${viewToolsHTML(placeholder, { video: true })}
       </div>

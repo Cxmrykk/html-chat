@@ -15,8 +15,8 @@
  * top-right one, each 10px in from its edge (on the right, from the
  * scrollbar, when there is one).
  *
- * A video shows its thumbnail with a play mark in the grid; opened, it is a
- * player as wide as the area, at the video's own aspect ratio.
+ * A video shows its thumbnail in the grid; opened, it is a player as wide as
+ * the area, at the video's own aspect ratio.
  *
  * Over a grid image there is nothing but, while editing, its corner buttons.
  * Its caption carries the tag, `[name]`, on the left, red with a `(!)` prefix
@@ -170,27 +170,6 @@
   width: 100%;
   height: auto;
   background: #000;
-}
-
-/* A play mark over a video's thumbnail in the grid. */
-.attachment-play {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  color: #fff;
-}
-
-.attachment-play .icon {
-  width: 2.5em;
-  height: 2.5em;
-  filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.8));
-}
-
-.attachment.is-video.expanded .attachment-play {
-  display: none;
 }
 
 .attachment.is-video.expanded .attachment-viewer {

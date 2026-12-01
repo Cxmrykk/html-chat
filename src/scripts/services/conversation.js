@@ -16,7 +16,7 @@ import { requestCompletion } from './api/completions.js';
 import { toolSchemasFor, runToolCall, offersImageTools } from './tools/index.js';
 import { wireImages, sendsGeneratedImages } from './images.js';
 import { passesModelFilter, capabilitiesFor, isMediaModel } from './models.js';
-import { sampleSpeed, stopSpeed } from './speed.js';
+import { startSpeed, sampleSpeed, resetSpeedRequest, pauseSpeed, stopSpeed } from './speed.js';
 import { syncVideoFrames } from './video-frames.js';
 import { videoJobState } from './video-generation.js';
 import { buildApiMessages } from '../core/tool-calls.js';
@@ -30,6 +30,7 @@ import {
   normalizeAttachment,
   normalizeAttachments,
   turnImagesBefore,
+  isVideo,
 } from '../core/attachments.js';
 import { GLOBAL_SETTINGS } from '../core/settings-schema.js';
 import { isThinking, isPreamble, THINKING_ROLE } from '../core/roles.js';
@@ -393,11 +394,13 @@ export async function setAttachmentsOpen(index, open) {
  * starts or the turn ends. Every box and preamble the turn makes is marked
  * `active` until the turn ends, which keeps their buttons hidden.
  *
- * When the turn ends, the answer that closes it is given copies of every
- * image and video the turn's calls made, opened.
+ * When a call returns a video, its frames are extracted right away (Attach
+ * First / Last Frame), so the next request can send them back. When the
+ * turn ends, the answer that closes it is given copies of every image and
+ * video the turn's calls made, opened.
  *
- * While text streams in, how fast it arrives is measured (`services/speed.js`)
- * and shown beside the chat in the sidebar.
+ * How fast text arrives is measured for the whole turn (`services/speed.js`)
+ * and shown in place of the chat's label in the sidebar.
  *
  * Messages are held by reference and their index is looked up when emitting,
  * so deleting or truncating mid-stream cannot redirect writes. A chat the
@@ -649,13 +652,14 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       roundModel = model;
       replay = null;
       shownThought = '';
+      resetSpeedRequest(chatId);
     },
 
     /** Apply everything accumulated so far this round. Safe to call repeatedly with the same reply. */
     apply({ thinking: thought = '', content = '', toolCalls = [], replay: latest = null } = {}) {
       if (latest) replay = latest;
 
-      // Everything the model wrote this request, for the speed shown beside the chat.
+      // Everything the model wrote this request, for the speed shown in the sidebar.
       const produced =
         thought.length +
         content.length +
@@ -675,7 +679,7 @@ function createTurn(chat, chatId, { resume = null } = {}) {
     },
 
     async settleRound() {
-      stopSpeed(chatId);
+      pauseSpeed(chatId);
 
       if (round.calls.length) {
         const reasoning = normalizeRoundReasoning({ model: roundModel, ...(replay || {}) });
@@ -707,7 +711,8 @@ function createTurn(chat, chatId, { resume = null } = {}) {
      * `{ content, failed, attachments }` and rejects only on the user's
      * abort. `onJob` lets a long-running tool (a video job) report where it
      * stands: kept on the call as `videoJob`, shown in its header, and
-     * stored, so a reload can pick the job up again.
+     * stored, so a reload can pick the job up again. A video the call
+     * returns has its frames extracted before the next request goes out.
      */
     async runCall(call, execute) {
       const holder = () =>
@@ -743,6 +748,13 @@ function createTurn(chat, chatId, { resume = null } = {}) {
       const after = holder();
       if (after) repaint(after, false);
       await persistChat(chatId);
+
+      if (images.some(isVideo)) {
+        // Frames now, so Send Generated Images can send them with the next request.
+        await syncVideoFrames(chatId).catch((error) =>
+          console.error('Could not extract video frames:', error),
+        );
+      }
     },
 
     async finish(outcome = null) {
@@ -917,6 +929,7 @@ async function runTurns(chatId, { carryReasoning = false } = {}) {
   const controller = new AbortController();
   const { signal } = controller;
   state.runtime.completionAbort = controller;
+  startSpeed(chatId);
 
   const config = state.data.config;
   const maxRounds = Math.max(
@@ -1000,6 +1013,7 @@ async function runTurns(chatId, { carryReasoning = false } = {}) {
     } catch (error) {
       console.error('Could not settle the turn:', error);
     }
+    stopSpeed(chatId);
     releaseRuntime(controller, chatId);
   }
 }

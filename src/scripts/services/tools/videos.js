@@ -8,8 +8,8 @@ import {
   fetchVideo,
   videoJobState,
 } from '../video-generation.js';
-import { uploadBlob } from '../images.js';
-import { syncVideoFrames } from '../video-frames.js';
+import { uploadBlob, sendsGeneratedImages } from '../images.js';
+import { syncVideoFrames, framesWanted } from '../video-frames.js';
 import {
   allImagesOf,
   imageRef,
@@ -51,6 +51,17 @@ function promptProblem(prompt) {
   return typeof prompt === 'string' && prompt.trim() ? '' : 'Error: `prompt` must be a non-empty string.';
 }
 
+/** What the model is told it can see of a video: nothing, or the frames sent back. */
+function visibilityNote() {
+  const unseen = 'The user can see the video; you cannot.';
+  if (!sendsGeneratedImages()) return unseen;
+  const wanted = framesWanted();
+  const which = [wanted.first && 'first', wanted.last && 'last'].filter(Boolean);
+  if (!which.length) return unseen;
+  const frames = which.length > 1 ? 'frames follow' : 'frame follows';
+  return `The user can see the video; you cannot, but its ${which.join(' and ')} ${frames} in the next message so you can check it.`;
+}
+
 function report(verb, model, record, notes = []) {
   const seconds = videoSeconds(record);
   const size = `${record.width}×${record.height}${seconds ? `, ${formatSeconds(seconds)}` : ''}`;
@@ -58,7 +69,7 @@ function report(verb, model, record, notes = []) {
     `${verb} 1 video${model ? ` with ${model}` : ''}:`,
     `- ${imageRef(record)} (${size})${notes.length ? `: ${notes.join('; ')}` : ''}`,
     '',
-    'The user can see the video; you cannot.',
+    visibilityNote(),
     `Pass its id to ${TOOL_NAMES.remixVideo} to change it.`,
   ].join('\n');
 }
@@ -102,7 +113,7 @@ export async function generateVideo(args, { signal, chatId, onJob } = {}) {
     params,
     reference,
     signal,
-    onJob: (job) => onJob?.({ ...job, model: job.model || model, seconds: job.seconds ?? params.seconds }),
+    onJob: (job) => onJob?.({ ...job, model: job.model || model }),
   });
   return { content: report('Generated', model, record, notes), failed: false, attachments: [record] };
 }
@@ -126,7 +137,6 @@ export async function remixVideo(args, { signal, chatId, onJob } = {}) {
     model,
     prompt: args.prompt.trim(),
     remixOf: video.remoteId,
-    params: video.duration ? { seconds: String(Math.round(video.duration)) } : {},
     signal,
     onJob: (job) => onJob?.({ ...job, model: job.model || model }),
   });
@@ -177,18 +187,11 @@ export async function recoverVideoJobs() {
     };
     try {
       const job = await waitForVideo({ id: call.videoJob.id, onJob: update });
-      const { record, note } = await fetchVideo({
-        job,
-        model: call.videoJob.model,
-        requestedSeconds: call.videoJob.seconds,
-      });
+      const record = await fetchVideo({ job, model: call.videoJob.model });
       call.attachments = [record];
-      call.result = report(
-        'Generated',
-        call.videoJob.model,
-        record,
-        [note, 'finished after the page was reloaded'].filter(Boolean),
-      );
+      call.result = report('Generated', call.videoJob.model, record, [
+        'finished after the page was reloaded',
+      ]);
       call.status = 'done';
       call.videoJob = { ...call.videoJob, status: 'completed', progress: 100 };
     } catch (error) {

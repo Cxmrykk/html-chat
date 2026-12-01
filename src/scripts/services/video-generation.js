@@ -7,9 +7,8 @@ import {
 } from './api/videos.js';
 import { ingestVideo } from './videos.js';
 import { requestedSize } from './image-cropping.js';
-import { normalizeAttachment, formatSeconds } from '../core/attachments.js';
 import { GLOBAL_SETTINGS, optionValue } from '../core/settings-schema.js';
-import { pickBoolean, pickNumber } from '../core/values.js';
+import { pickNumber } from '../core/values.js';
 import { TOOL_VIDEO_OPTIONS } from '../core/tools.js';
 
 /**
@@ -21,14 +20,9 @@ import { TOOL_VIDEO_OPTIONS } from '../core/tools.js';
  *   - Long jobs: a job is polled until it finishes, every Video Poll
  *     Interval. Where it stands is reported (`onJob`), so the transcript can
  *     show its progress and keep its id, and a reload can pick it up again.
- *   - Auto-trimming: a video slightly longer than requested is trimmed to
- *     the requested length, losslessly, by recording where playback ends
- *     (`trimEnd`). The file is kept whole.
  */
 
 const FAILED_STATUSES = ['failed', 'cancelled', 'canceled', 'expired'];
-/** Lengths closer than this to the request count as matching it. */
-const MATCH_SECONDS = 0.1;
 
 const FIT_LABELS = { cover: 'filled and cropped', contain: 'fitted and letterboxed', stretch: 'stretched' };
 
@@ -53,8 +47,6 @@ export function videoJobState(job, previous = {}) {
     progress: Number.isFinite(progress)
       ? Math.max(0, Math.min(100, Math.round(progress)))
       : (previous.progress ?? 0),
-    seconds:
-      job?.seconds !== undefined && job?.seconds !== null ? String(job.seconds) : previous.seconds || '',
     ...(previous.error ? { error: previous.error } : {}),
   };
 }
@@ -88,59 +80,6 @@ function delay(ms, signal) {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-/* ------------------------------------------------------------------ *
- * Auto-trim
- * ------------------------------------------------------------------ */
-
-export function trimSettings() {
-  const config = state.data.config;
-  return {
-    enabled: pickBoolean(true, config.autoTrimVideo, GLOBAL_SETTINGS.autoTrimVideo.default),
-    tolerance: Math.max(
-      0,
-      pickNumber(10, config.autoTrimTolerance, GLOBAL_SETTINGS.autoTrimTolerance.default),
-    ),
-  };
-}
-
-function percent(fraction) {
-  return (fraction * 100).toFixed(1).replace(/\.0$/, '');
-}
-
-/**
- * Where a video of `duration` seconds should stop for a request of
- * `requested` seconds, and a note for the model saying what was done.
- */
-export function trimDecision(duration, requested, settings = trimSettings()) {
-  const wanted = Number.parseFloat(requested);
-  if (!(wanted > 0) || !(duration > 0)) return { trimEnd: null, note: '' };
-
-  const got = formatSeconds(duration);
-  const asked = formatSeconds(wanted);
-  if (Math.abs(duration - wanted) < MATCH_SECONDS) return { trimEnd: null, note: '' };
-  if (duration < wanted) {
-    return { trimEnd: null, note: `returned at ${got}, shorter than the requested ${asked}; left as it is` };
-  }
-
-  const excess = (duration - wanted) / wanted;
-  if (!settings.enabled) {
-    return {
-      trimEnd: null,
-      note: `returned at ${got} instead of the requested ${asked}; Auto-Trim is off, so it was left as it is`,
-    };
-  }
-  if (excess * 100 > settings.tolerance + 1e-9) {
-    return {
-      trimEnd: null,
-      note: `returned at ${got}, ${percent(excess)}% longer than the requested ${asked}, beyond the ${settings.tolerance}% Auto-Trim allowance; left as it is`,
-    };
-  }
-  return {
-    trimEnd: wanted,
-    note: `returned at ${got}; trimmed to the requested ${asked} (playback and its last frame end there; the file is kept whole)`,
-  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -244,20 +183,14 @@ function videoName(model) {
   return `${base}-${Date.now()}.mp4`;
 }
 
-/**
- * Download a completed job's video, hold it, and resolve with
- * `{ record, note }`: its attachment record, trimmed to `requestedSeconds`
- * when Auto-Trim allows, and what was done about its length.
- */
-export async function fetchVideo({ job, model, requestedSeconds, signal }) {
+/** Download a completed job's video, hold it, and resolve with its attachment record. */
+export async function fetchVideo({ job, model, signal }) {
   const blob = await requestVideoContent({ config: state.data.config, id: job.id, signal });
-  const record = await ingestVideo(blob, {
+  return ingestVideo(blob, {
     name: videoName(model || job.model),
     remoteId: job.id,
     model: model || job.model || '',
   });
-  const { trimEnd, note } = trimDecision(record.duration, requestedSeconds ?? job.seconds);
-  return { record: trimEnd ? normalizeAttachment({ ...record, trimEnd }) || record : record, note };
 }
 
 /**
@@ -290,12 +223,6 @@ export async function createVideo({
   }
 
   const done = await waitForVideo({ id: job.id, initial: job, signal, onJob });
-  const { record, note } = await fetchVideo({
-    job: done,
-    model: done.model || model,
-    requestedSeconds: params.seconds ?? done.seconds,
-    signal,
-  });
-  if (note) notes.push(note);
+  const record = await fetchVideo({ job: done, model: done.model || model, signal });
   return { record, notes, job: done };
 }

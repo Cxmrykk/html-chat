@@ -32,6 +32,7 @@ import {
 import { renderSettingsView } from './views/settings-view.js';
 import { renderChatsView } from './views/chats-view.js';
 import { syncTicker } from './ticker.js';
+import { syncFavicon } from './favicon.js';
 
 /**
  * Declarative event bindings mapping store events to UI renders.
@@ -233,6 +234,7 @@ export function installBindings() {
     renderSendButton();
     renderAttachButton();
     syncTicker(state.runtime.generation.active);
+    syncFavicon(state.runtime.generation.active);
   });
 
   on(EVENTS.CONTEXT, ({ chatId } = {}) => {

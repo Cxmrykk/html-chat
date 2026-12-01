@@ -506,13 +506,15 @@
 }
 
 /*
- * Collapsed, the block is a scroll area of its own, `--preview-lines` tall.
- * Scrolling past either end hands the gesture back to the transcript.
+ * Collapsed, the block is `--preview-lines` tall. It is still a scroll area,
+ * so opening and closing can choose which lines it shows, but the user
+ * cannot scroll it: it has no scrollbars, and a wheel or touch over it
+ * scrolls the transcript.
  */
 .msg-content pre.collapsible-code.collapsed {
   /* Line-height (1.6) * lines + top padding (10px) + bottom padding (10px) */
   max-height: calc(var(--preview-lines, 5) * 1.6em + 20px);
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 .code-collapse-overlay {
@@ -521,8 +523,8 @@
 
 /*
  * The fade and the hint, over the bottom of the preview. Its insets are set
- * from the block's borders and scrollbars, so the scrollbars stay clear; it
- * fades out once the preview shows the last line.
+ * from the block's borders; it fades out once the preview shows the last
+ * line.
  */
 .msg-content pre.collapsible-code.collapsed + .code-collapse-overlay {
   display: flex;

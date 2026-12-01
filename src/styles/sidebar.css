@@ -153,7 +153,7 @@
   color: var(--text);
 }
 
-/* The chat's name, or its token and image count, then its generation speed. */
+/* The chat's name, its token and image count, or, while it processes a reply, its generation speed. */
 .chat-item-title {
   cursor: pointer;
   flex-grow: 1;
@@ -182,15 +182,7 @@
   color: var(--text);
 }
 
-.chat-speed {
-  flex: 0 0 auto;
-  margin-left: 6px;
-  font-size: 0.85em;
-  font-variant-numeric: tabular-nums;
-}
-
-.chat-item.active .chat-label,
-.chat-item.active .chat-speed {
+.chat-item.active .chat-label {
   color: var(--text);
 }
 

@@ -5,7 +5,7 @@ import { roundsOf } from './thinking.js';
  * stand-in:
  *
  *   { hash, name, type, width, height, size, placeholder,
- *     kind?, duration?, trimEnd?, remoteId?, model?, frame?, source? }
+ *     kind?, duration?, remoteId?, model?, frame?, source? }
  *
  * `hash` identifies the original's bytes (`<algorithm>-<hex>`), `width` and
  * `height` are its pixel size, and `placeholder` is a tiny image data URL of
@@ -14,11 +14,11 @@ import { roundsOf } from './thinking.js';
  * `services/videos.js`). When neither has it, the placeholder is what is
  * shown and, for an image, scaled up to the original size, what is sent.
  *
- * A video has `kind: 'video'`, its length (`duration`, seconds), where
- * Auto-Trim ends its playback (`trimEnd`), the server's id of the job that
- * made it (`remoteId`, for remixing) and the model that made it. A record
- * without `kind` is an image. An image extracted from a video (its first or
- * last frame) names that video (`source`) and which frame it is (`frame`).
+ * A video has `kind: 'video'`, its length (`duration`, seconds), the
+ * server's id of the job that made it (`remoteId`, for remixing) and the
+ * model that made it. A record without `kind` is an image. An image
+ * extracted from a video (its first or last frame) names that video
+ * (`source`) and which frame it is (`frame`).
  *
  * Images also come from the model: an image (or video) tool call carries what
  * it made as the call's own `attachments`, and the answer that ends the turn
@@ -88,8 +88,6 @@ export function normalizeAttachment(value) {
     record.kind = 'video';
     const duration = positiveSeconds(value.duration);
     if (duration) record.duration = duration;
-    const trimEnd = positiveSeconds(value.trimEnd);
-    if (trimEnd && (!duration || trimEnd < duration)) record.trimEnd = trimEnd;
     if (typeof value.remoteId === 'string' && value.remoteId) record.remoteId = value.remoteId;
     if (typeof value.model === 'string' && value.model) record.model = value.model;
   } else if (
@@ -119,9 +117,9 @@ export function isImage(attachment) {
   return Boolean(attachment) && !isVideo(attachment);
 }
 
-/** How long a video plays: to where it was trimmed, or its whole length. Null when unknown. */
+/** How long a video plays: its whole length. Null when unknown. */
 export function videoSeconds(attachment) {
-  return attachment?.trimEnd || attachment?.duration || null;
+  return attachment?.duration || null;
 }
 
 /** A length in seconds as it reads, e.g. "4s" or "4.2s". */
@@ -181,7 +179,8 @@ export function sendsImages(message) {
 /**
  * The images a request built from this message sends: a user message's own,
  * and with `generated`, what the model made (an assistant message's
- * attachments, the images of tool calls). Never a video.
+ * attachments, the images of tool calls, video frames among them). Never a
+ * video.
  */
 export function imagesToSend(message, { generated = false } = {}) {
   let list;

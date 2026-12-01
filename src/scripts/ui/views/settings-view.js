@@ -22,13 +22,19 @@ import {
  * pages pick models: Filter Models, Identify and Toggle Image Models, and
  * Identify and Toggle Video Models. Image and video models are only used by
  * their tools; the chat is for text models.
+ *
+ * Leaving the main page for one of those pages remembers how far it was
+ * scrolled, and coming back puts it there again.
  */
 
 const ALL_MODELS_LABEL = 'All models (defaults)';
 const SELECT_ID = 'settings-model-select';
-const IMAGE_CATEGORY = GLOBAL_SETTINGS.sendGeneratedImages.category;
+const IMAGE_CATEGORY = GLOBAL_SETTINGS.editMaxPixels.category;
 const VIDEO_CATEGORY = GLOBAL_SETTINGS.videoCacheMB.category;
 const FILTER_CATEGORY = GLOBAL_SETTINGS.modelFilterMode.category;
+
+/** How far the main page was scrolled when one of the model pages was opened. */
+let mainScroll = 0;
 
 /* ------------------------------------------------------------------ *
  * Main page
@@ -377,6 +383,18 @@ function restoreFocus(container, saved) {
   target?.focus({ preventScroll: true });
 }
 
+/**
+ * Where the page about to be drawn should be scrolled: where it was, when it
+ * is redrawn; where the main page was left, when coming back to it from a
+ * model page; otherwise the top.
+ */
+function scrollFor(container, previous, name) {
+  if (previous === 'main' && name !== 'main') mainScroll = container.scrollTop;
+  if (previous === name) return container.scrollTop;
+  if (name === 'main' && PAGES[previous]) return mainScroll;
+  return 0;
+}
+
 export function renderSettingsView() {
   const container = $('#chat-container');
   if (!container) return;
@@ -385,7 +403,7 @@ export function renderSettingsView() {
   const name = PAGES[requested] ? requested : 'main';
 
   const previous = container.querySelector(':scope > .settings-panel')?.dataset.page;
-  const scroll = previous === name ? container.scrollTop : 0;
+  const scroll = scrollFor(container, previous, name);
   const focus = focusedControl(container);
 
   container.innerHTML = name === 'main' ? mainPageHTML() : subPageHTML(name, PAGES[name]);

@@ -225,8 +225,8 @@ export async function ingestVideo(blob, { name = 'video.mp4', remoteId = '', mod
 
 /**
  * The first or last frame (`which`) of a video attachment, as a PNG blob, or
- * null when its original is not stored. The last frame is where it was
- * trimmed, if it was.
+ * null when its original is not stored. The last frame is read just before
+ * the video's end.
  */
 export async function extractFrame(attachment, which) {
   const blob = await originalVideoBlob(attachment.hash);
