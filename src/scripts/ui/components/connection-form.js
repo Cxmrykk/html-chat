@@ -4,7 +4,7 @@ import { imageModels, videoModels } from '../../services/models.js';
 
 /**
  * The sidebar's connection form, beyond what the user types into it. The
- * Image (and Video) Manipulation switch only means something once such a
+ * Image (and Video) Generation switch only means something once such a
  * model is identified, so until then it is not shown. Its checked state is
  * kept while hidden.
  */

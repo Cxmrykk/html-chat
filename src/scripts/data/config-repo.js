@@ -24,9 +24,9 @@ const BASE_CONFIG = {
   /** The models Filter Models names: hidden or shown alone, per Model Filter Mode. */
   modelFilterList: [],
   jsExecution: false,
-  /** The sidebar's Image Manipulation switch: whether the image tools may be offered. */
+  /** The sidebar's Image Generation switch: whether the image tools may be offered. */
   imageGeneration: false,
-  /** The sidebar's Video Manipulation switch: whether the video tools may be offered. */
+  /** The sidebar's Video Generation switch: whether the video tools may be offered. */
   videoGeneration: false,
   lastModel: '',
   reasoningEffort: DEFAULT_EFFORT,

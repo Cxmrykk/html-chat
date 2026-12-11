@@ -176,7 +176,7 @@ If an original is gone, its tag turns red, and the opened image offers **Restore
 
 1. Open the advanced settings, then **Image Generation → Identify Image Models**.
 2. Click models to mark them as image models. Requests to image models go to `/images/generations` and `/images/edits`, not chat completions.
-3. Tick **Image Manipulation** in the sidebar (shown once an image model is identified). The chat model gets `list_image_models`, `generate_image` and `edit_image`, and can use every image model except those you switch off under **Toggle Image Models**.
+3. Tick **Image Generation** in the sidebar (shown once an image model is identified). The chat model gets `list_image_models`, `generate_image` and `edit_image`, and can use every image model except those you switch off under **Toggle Image Models**.
 
 Image models are only used through these tools. They never appear in the model dropdown.
 

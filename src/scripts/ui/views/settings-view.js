@@ -291,7 +291,7 @@ const PAGES = {
     title: 'Identify Image Models',
     note: () =>
       'Click a model to mark it as an image model, and again to unmark it. Image models are used only by the image tools ' +
-      '(Image Manipulation, in the sidebar), through the Images API (/images/generations and /images/edits). They are never ' +
+      '(Image Generation, in the sidebar), through the Images API (/images/generations and /images/edits). They are never ' +
       'offered in the model dropdown: the chat is for text models. Nothing is detected: only the models marked here are image models.',
     rows: () =>
       identifyRowsHTML({
@@ -304,7 +304,7 @@ const PAGES = {
   imageToolModels: {
     title: 'Toggle Image Models',
     note: () =>
-      'The image tools (Image Manipulation, in the sidebar) may use every identified image model unless it is switched off here. ' +
+      'The image tools (Image Generation, in the sidebar) may use every identified image model unless it is switched off here. ' +
       'Click a model to switch it off, and again to switch it back on.',
     rows: () =>
       toolRowsHTML({
@@ -319,7 +319,7 @@ const PAGES = {
     title: 'Identify Video Models',
     note: () =>
       'Click a model to mark it as a video model, and again to unmark it. Video models are used only by the video tools ' +
-      '(Video Manipulation, in the sidebar), through the Videos API (/videos). They are never offered in the model dropdown. ' +
+      '(Video Generation, in the sidebar), through the Videos API (/videos). They are never offered in the model dropdown. ' +
       'Nothing is detected: only the models marked here are video models.',
     rows: () =>
       identifyRowsHTML({
@@ -332,7 +332,7 @@ const PAGES = {
   videoToolModels: {
     title: 'Toggle Video Models',
     note: () =>
-      'The video tools (Video Manipulation, in the sidebar) may use every identified video model unless it is switched off here. ' +
+      'The video tools (Video Generation, in the sidebar) may use every identified video model unless it is switched off here. ' +
       'Click a model to switch it off, and again to switch it back on.',
     rows: () =>
       toolRowsHTML({
