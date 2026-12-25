@@ -6,7 +6,7 @@ export const KEYS = {
   chatIndex: 'mf_chat_index',
   chat: (id) => `mf_chat_${id}`,
   sidebarHidden: 'mf_sidebar_hidden',
-  titleHidden: 'mf_title_hidden',
+  chatHidden: 'mf_chat_hidden',
   promptHeight: 'mf_prompt_height',
   theme: 'mf_theme',
   /** Legacy single-record chat key for backward compatibility migrations. */

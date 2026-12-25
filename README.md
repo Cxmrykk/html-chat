@@ -47,7 +47,7 @@ I built this to improve my own LLM workflow since I found that I was juggling to
 | `Alt + T`             | New chat                                                                                    |
 | `Alt + R` / `Alt + W` | Rename / Delete current chat                                                                |
 | `Alt + Up` / `Down`   | Switch between chats                                                                        |
-| `Alt + P` / `O` / `D` | Toggle sidebar / title / theme                                                              |
+| `Alt + P` / `C` / `D` | Toggle sidebar / chat / theme                                                                |
 | `Alt + I`             | Toggle advanced settings                                                                    |
 | `Ctrl/Cmd + Click`    | Copy code block, math formula, or chat transcript; edit thinking levels (on model selector) |
 

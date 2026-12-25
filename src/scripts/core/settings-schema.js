@@ -430,8 +430,8 @@ export const GLOBAL_SETTINGS = {
     type: 'boolean',
     default: 'true',
     tooltip:
-      'While a chat is processing a reply (thinking, writing, running tools), show how fast the model writes in place of its name or counts in the sidebar, in estimated tokens per second, updated every second. ' +
-      'Between requests and while tools run, the last speed measured stays. Click to switch.',
+      'While the model is writing (reasoning, an answer or a tool call), show how fast in place of the chat’s name or counts in the sidebar, in estimated tokens per second, updated every second. ' +
+      'While nothing is being written (waiting for a response, or for a tool to finish), the name or counts are shown as usual. Click to switch.',
     display: showOnOff,
   },
   collapseThinking: {

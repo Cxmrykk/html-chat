@@ -27,9 +27,9 @@ function writeMirror(key, value) {
   }
 }
 
-function syncMirror({ sidebarHidden, titleHidden, theme }) {
+function syncMirror({ sidebarHidden, chatHidden, theme }) {
   writeMirror(KEYS.sidebarHidden, sidebarHidden === true);
-  writeMirror(KEYS.titleHidden, titleHidden === true);
+  writeMirror(KEYS.chatHidden, chatHidden === true);
   writeMirror(KEYS.theme, theme || 'light');
 }
 
@@ -46,9 +46,9 @@ function resolveFlag(stored, key) {
 }
 
 export async function loadPrefs() {
-  const [sidebarHidden, titleHidden, promptHeight, currentChatId, theme] = await idb.getMany([
+  const [sidebarHidden, chatHidden, promptHeight, currentChatId, theme] = await idb.getMany([
     KEYS.sidebarHidden,
-    KEYS.titleHidden,
+    KEYS.chatHidden,
     KEYS.promptHeight,
     KEYS.currentChatId,
     KEYS.theme,
@@ -56,7 +56,7 @@ export async function loadPrefs() {
 
   const prefs = {
     sidebarHidden: resolveFlag(sidebarHidden, KEYS.sidebarHidden),
-    titleHidden: resolveFlag(titleHidden, KEYS.titleHidden),
+    chatHidden: resolveFlag(chatHidden, KEYS.chatHidden),
     promptHeight: promptHeight || '',
     currentChatId: currentChatId || null,
     theme: theme || readMirror(KEYS.theme) || preferredTheme(),
@@ -68,11 +68,11 @@ export async function loadPrefs() {
 }
 
 /** Every preference in one transaction. */
-export async function savePrefs({ sidebarHidden, titleHidden, promptHeight, currentChatId, theme }) {
-  syncMirror({ sidebarHidden, titleHidden, theme });
+export async function savePrefs({ sidebarHidden, chatHidden, promptHeight, currentChatId, theme }) {
+  syncMirror({ sidebarHidden, chatHidden, theme });
   await idb.setMany([
     [KEYS.sidebarHidden, sidebarHidden],
-    [KEYS.titleHidden, titleHidden],
+    [KEYS.chatHidden, chatHidden],
     [KEYS.promptHeight, promptHeight],
     [KEYS.currentChatId, currentChatId || ''],
     [KEYS.theme, theme || 'light'],

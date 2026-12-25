@@ -83,7 +83,7 @@ export function installShortcuts() {
         w: () => current && runCommand('chat.delete', { id: current }),
         r: () => current && runCommand('chat.rename', { id: current }),
         p: () => runCommand('ui.toggleSidebar'),
-        o: () => runCommand('ui.toggleTitle'),
+        c: () => runCommand('ui.toggleChat'),
         d: () => runCommand('ui.toggleTheme'),
         i: () => runCommand('settings.toggle', {}),
       };

@@ -38,7 +38,9 @@
   --role-system-bg: #fff8e6;
   --role-error: #c00000;
   --role-error-bg: #ffeeee;
-  --role-tool: #00cc66;
+  /* Dark enough to read on a light surface (the running spinner, the done
+   * tick); dark mode lifts it again in `theme.css`. */
+  --role-tool: #00994d;
   --role-tool-bg: #eaffea;
   --role-thinking: #888;
   --role-thinking-bg: #f4f4f4;

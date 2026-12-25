@@ -33,7 +33,7 @@ export const state = {
      */
     settingsPage: 'main',
     sidebarHidden: false,
-    titleHidden: false,
+    chatHidden: false,
     promptHeight: '',
     theme: 'light',
     collapsedChatGroups: [],
@@ -224,7 +224,7 @@ export function persistChat(id = state.data.currentChatId) {
 export function persistPrefs() {
   return prefsRepo.savePrefs({
     sidebarHidden: state.session.sidebarHidden,
-    titleHidden: state.session.titleHidden,
+    chatHidden: state.session.chatHidden,
     promptHeight: state.session.promptHeight,
     currentChatId: state.data.currentChatId,
     theme: state.session.theme,

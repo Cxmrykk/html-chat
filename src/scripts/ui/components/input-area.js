@@ -327,13 +327,14 @@ export function setSettingsEditorValue(value) {
 
 /**
  * Chrome state is expressed as three classes on <html>. Stylesheets do the
- * rest: showing or hiding the header and sidebar, striking through the matching
- * toggle word, and swapping the theme tokens. The same classes are set by the
- * pre-paint script in index.html, so this only ever confirms or corrects them.
+ * rest: showing or hiding the chat and the sidebar, striking through the
+ * matching toggle word, and swapping the theme tokens. The same classes are
+ * set by the pre-paint script in index.html, so this only ever confirms or
+ * corrects them.
  */
 export function applyChromeState() {
   const root = document.documentElement;
   root.classList.toggle('sidebar-hidden', state.session.sidebarHidden);
-  root.classList.toggle('title-hidden', state.session.titleHidden);
+  root.classList.toggle('chat-hidden', state.session.chatHidden);
   root.classList.toggle('dark-theme', state.session.theme === 'dark');
 }

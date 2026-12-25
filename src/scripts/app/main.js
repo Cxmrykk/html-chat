@@ -49,7 +49,7 @@ async function init() {
   setSession(
     {
       sidebarHidden: prefs.sidebarHidden,
-      titleHidden: prefs.titleHidden,
+      chatHidden: prefs.chatHidden,
       promptHeight: prefs.promptHeight,
       theme: prefs.theme,
     },

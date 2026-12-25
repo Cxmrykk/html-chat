@@ -21,7 +21,7 @@
        * Pre-paint chrome restore.
        *
        * IndexedDB is async: by the time prefs load the page has already
-       * painted, so a dark-mode reload flashes white and the sidebar/header
+       * painted, so a dark-mode reload flashes white and the sidebar/chat
        * jump. `data/prefs-repo.js` mirrors exactly these three values into
        * localStorage, which is readable synchronously, for this script alone.
        * Key names must stay in step with `data/keys.js`.
@@ -45,7 +45,7 @@
 
         if (theme === 'dark' || (!theme && prefersDark)) root.classList.add('dark-theme');
         if (read('mf_sidebar_hidden') === 'true') root.classList.add('sidebar-hidden');
-        if (read('mf_title_hidden') === 'true') root.classList.add('title-hidden');
+        if (read('mf_chat_hidden') === 'true') root.classList.add('chat-hidden');
       })();
     </script>
 
@@ -55,16 +55,11 @@
     <div class="top-actions">
       <a id="toggle-theme-btn" class="top-btn" title="Toggle dark mode (Alt+D)"
          data-command="ui.toggleTheme">[<span class="toggle-word">light</span>]</a>
-      <a id="toggle-title-btn" class="top-btn" title="Toggle title (Alt+O)"
-         data-command="ui.toggleTitle">[<span class="toggle-word">title</span>]</a>
+      <a id="toggle-chat-btn" class="top-btn" title="Toggle chat (Alt+C)"
+         data-command="ui.toggleChat">[<span class="toggle-word">chat</span>]</a>
       <a id="toggle-sidebar-btn" class="top-btn" title="Toggle sidebar (Alt+P)"
          data-command="ui.toggleSidebar">[<span class="toggle-word">sidebar</span>]</a>
     </div>
-
-    <header id="header">
-      <h1>HTML Chat</h1>
-      <p>Browser-based chat for OpenAI-compatible APIs.</p>
-    </header>
 
     <div class="grid">
       <aside class="sidebar" id="sidebar">

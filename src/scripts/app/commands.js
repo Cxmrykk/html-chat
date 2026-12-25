@@ -480,8 +480,8 @@ export const commands = {
     persistPrefs();
   },
 
-  'ui.toggleTitle': () => {
-    setSession({ titleHidden: !state.session.titleHidden });
+  'ui.toggleChat': () => {
+    setSession({ chatHidden: !state.session.chatHidden });
     persistPrefs();
   },
 

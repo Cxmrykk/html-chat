@@ -26,8 +26,11 @@ import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '..
  * until another chat is opened or a message is sent. The open chat's counts
  * include what is typed in the composer and the images waiting there.
  *
- * While a chat is processing a reply, its label is replaced by how fast the
- * model writes (Generation Speed), for the whole turn.
+ * While a chat writes a reply, its label is replaced by how fast the model
+ * writes (Generation Speed). Whenever it is not writing — before the first
+ * word, between requests, while a tool call runs — the label is its name or
+ * its counts again, at the tick the speed updates on rather than the instant
+ * the pause began.
  *
  * A label that does not fit scrolls (`ui/marquee.js`). Everything is grey
  * but a named chat's name; the open chat is in the full text colour.
@@ -106,10 +109,11 @@ function revealsCounts(chat) {
   return state.session.revealStatsChatId === chat.id && setting('showCountsWhileEditing');
 }
 
-/** The speed while the chat processes a reply, e.g. "42.3 t/s", or ''. */
+/** The speed while the chat writes, e.g. "42.3 t/s", or '' while it waits. */
 function speedLabel(chat) {
   if (!speedShown() || !isMeasuringSpeed(chat.id)) return '';
-  return `${(generationSpeed(chat.id) ?? 0).toFixed(1)} t/s`;
+  const tps = generationSpeed(chat.id);
+  return tps === null ? '' : `${tps.toFixed(1)} t/s`;
 }
 
 /** What the label reads, and whether it is a name. */

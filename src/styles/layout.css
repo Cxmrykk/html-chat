@@ -1,13 +1,12 @@
-header {
-  flex-shrink: 0;
-}
-
 /*
  * Chrome visibility is keyed off <html> classes rather than a class on the
  * element itself, so the pre-paint script in index.html can restore it before
  * anything renders. `applyChromeState` keeps these in sync afterwards.
  */
-:root.title-hidden #header {
+
+/* The chat panel, composer and everything below them. With it gone the
+ * sidebar takes the whole grid. */
+:root.chat-hidden .main {
   display: none;
 }
 
@@ -36,8 +35,8 @@ header {
 }
 
 /*
- * A struck-through word means "off": [title] when the header is showing,
- * [t̶i̶t̶l̶e̶] when it is not. The theme toggle names the mode you would switch
+ * A struck-through word means "off": [chat] when the chat is showing,
+ * [c̶h̶a̶t̶] when it is not. The theme toggle names the mode you would switch
  * *to*, so [light] is struck through exactly when dark mode is on. Purely
  * declarative, so there is no label to re-render and nothing to flash on load.
  */
@@ -45,7 +44,7 @@ header {
   text-decoration: none;
 }
 
-:root.title-hidden #toggle-title-btn .toggle-word,
+:root.chat-hidden #toggle-chat-btn .toggle-word,
 :root.sidebar-hidden #toggle-sidebar-btn .toggle-word,
 :root.dark-theme #toggle-theme-btn .toggle-word {
   text-decoration: line-through;
