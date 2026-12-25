@@ -44,13 +44,17 @@ I built this to improve my own LLM workflow since I found that I was juggling to
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | `Ctrl/Cmd + Enter`    | Send message / Save edit                                                                    |
 | `Shift + Click` Send  | Add message without calling the API                                                         |
+| `Alt + Click`         | Edit the clicked part of a message                                                          |
+| `Up` / `Down`         | Previous / next part of the chat (paragraph, list, code block...), when not typing          |
+| `Shift + Up` / `Down` | Previous / next message, when not typing                                                    |
 | `Alt + T`             | New chat                                                                                    |
 | `Alt + R` / `Alt + W` | Rename / Delete current chat                                                                |
 | `Alt + Up` / `Down`   | Switch between chats                                                                        |
-| `Alt + P` / `C` / `D` | Toggle sidebar / chat / theme                                                                |
+| `Alt + P` / `C` / `D` | Toggle sidebar / chat / theme                                                               |
 | `Alt + I`             | Toggle advanced settings                                                                    |
 | `Ctrl/Cmd + Click`    | Copy code block, math formula, or chat transcript; edit thinking levels (on model selector) |
 
 ## License
 
 See [LICENSE](LICENSE).
+

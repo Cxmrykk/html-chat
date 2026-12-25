@@ -1,29 +1,65 @@
 /* ------------------------------------------------------------------ *
- * The part of an edited message the composer shows
- * (ui/components/edit-viewport.js)
+ * What is drawn over a message being edited, besides the dotted outline of
+ * the selection (styles/chat.css). From back to front:
  *
- * One overlay per edited row: a solid bar over the row's dashed left border,
- * and a tint over what is beside it. It lies above the content because code
- * blocks have a background of their own, which would hide a tint behind them.
- * The orange is translucent, so it suits both themes as it is.
+ *   - the solid stretch of the side bar beside the selected blocks
+ *     (ui/components/edit-selection.js);
+ *   - the part of them the composer shows: a solid orange bar and a tint;
+ *   - the cursor (both ui/components/edit-viewport.js).
+ *
+ * The tint lies above the content because code blocks have a background of
+ * their own, which would hide a tint behind them. The orange is translucent,
+ * so it suits both themes as it is.
  * ------------------------------------------------------------------ */
 
+/* Both bars lie over the row's 4px left border, outside its padding box. */
+.edit-selection-bar,
 .edit-viewport {
   position: absolute;
-  /* Over the row's 4px left border, which lies outside its padding box. */
   left: -4px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+/* The row's own role colour, solid where the row's border is dashed. */
+.edit-selection-bar {
+  z-index: 3;
+  width: 4px;
+  border-left: 4px solid;
+  border-left-color: inherit;
+}
+
+.edit-viewport {
   right: 0;
   z-index: 4;
-  box-sizing: border-box;
   min-height: 2px;
   border-left: 4px solid #ff8800;
   background: rgba(255, 136, 0, 0.14);
+}
+
+/* Its size, colour and slant are set from the text it stands in. */
+.edit-caret {
+  position: absolute;
+  z-index: 6;
   pointer-events: none;
+  animation: edit-caret-blink 1.1s step-end infinite;
+}
+
+@keyframes edit-caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .edit-caret {
+    animation: none;
+  }
 }
 
 /*
  * `content-visibility: auto` clips a row to its padding box, which would cut
- * off the bar over its border. `isolation` keeps the overlays' stacking order
+ * off the bars over its border. `isolation` keeps the overlays' stacking order
  * inside the row, as it was.
  */
 #chat-container > .msg.editing {

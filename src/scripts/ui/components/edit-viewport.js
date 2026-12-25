@@ -5,32 +5,49 @@ import { pickBoolean } from '../../core/values.js';
 import { draftToLoaded } from '../../core/draft-offsets.js';
 import { rowAt } from '../rows.js';
 import { sourceBlocks } from '../markdown.js';
-import { visibleOffsets } from '../text-layout.js';
+import { visibleOffsets, scrollTopAt } from '../text-layout.js';
 import { buildSourceMap, rangeOnScreen, lineIn } from '../source-spans.js';
+import { caretOnScreen } from '../source-caret.js';
 import {
   fitPreview,
   releasePreview,
   isPreviewFitted,
   holdScrollAnchoring,
 } from '../code-collapse.js';
+import {
+  openRegion,
+  closeRegion,
+  showDraft,
+  shownDraft,
+  draftTypeset,
+} from './edit-draft.js';
+import { syncEditSelection } from './edit-selection.js';
 
 /**
- * The orange band that shows, in the message being edited, which part of it
- * the composer has in view.
+ * Keeps the message being edited in step with the composer: what is typed is
+ * rendered in place (`components/edit-draft.js`), an orange band marks the
+ * part the composer has in view, and a cursor stands where the composer's is.
  *
  * The band follows the composer continuously: its edges are fractional
  * positions in the text, not whole blocks or lines. A collapsed code block
  * the composer shows is resized to the lines in view, never below its usual
  * collapsed height (`fitPreview`).
  *
- * With Edit Scroll Sync on, scrolling or resizing the composer also glides
- * the transcript to keep the band centred. It never works the other way:
- * scrolling the transcript leaves the composer alone, and stops a glide.
- * Picking a part to edit does not scroll the transcript either.
+ * How the transcript moves:
+ *
+ *   - typing: the band stays exactly where it is on screen, however much the
+ *     message grows or shrinks around it;
+ *   - changing the selection: the composer keeps showing the same text, if it
+ *     is still selected, and the band stays where it is;
+ *   - scrolling or resizing the composer: with Edit Scroll Sync on, the
+ *     transcript glides to keep the band centred.
+ *
+ * It never works the other way: scrolling the transcript leaves the composer
+ * alone, and stops a glide.
  *
  * The composer's own events are listened to here, since nothing in them is an
- * action: they only move the band. Every render that touches the edited row
- * calls `syncEditViewport`, which is idempotent.
+ * action. Every render that touches the edited row calls `syncEditViewport`,
+ * which is idempotent.
  */
 
 /** How quickly a glide closes in on its goal: most of the way in twice this. */
@@ -38,21 +55,45 @@ const GLIDE_MS = 60;
 const SETTLED_PX = 0.5;
 /** A scroll position further than this from the glide's own was set by someone else. */
 const MOVED_PX = 2;
+/** How close to the side of a code block the cursor may come before the code moves. */
+const CARET_MARGIN_PX = 16;
+
+/** Runs a change with an element held still on screen; see `connectEditViewport`. */
+let still = (_find, change) => change();
 
 let wired = false;
 let band = null;
+let caretMark = null;
+let caretPlace = '';
 let rowObserver = null;
 
-/** What is being shown: `{ row, content, source, range, loaded, base, map }`. */
+/**
+ * What is being shown:
+ *
+ *   { row, content, source, range, loaded, base, map, mapper, typed,
+ *     shift, shifted }
+ *
+ * `typed` is what the composer held when last drawn (`{ text, visible,
+ * caret }`). `shifted` is the code moved `shift` pixels aside to show the
+ * cursor in a collapsed block.
+ */
 let model = null;
 
 let frame = 0;
-let followQueued = false;
+let queued = { follow: false, hold: false };
 let lastScrollTop = 0;
 let lastHeight = null;
 
 /** `{ frame, at, time }` while the transcript is gliding. */
 let glide = null;
+
+/**
+ * `keepStill(find, change)` runs `change` and scrolls so that the element
+ * `find()` returns ends up where it was. The transcript's view provides it.
+ */
+export function connectEditViewport({ keepStill }) {
+  still = keepStill;
+}
 
 function scrollSyncOn() {
   return pickBoolean(
@@ -62,11 +103,15 @@ function scrollSyncOn() {
   );
 }
 
+function px(value) {
+  return Number.parseFloat(value) || 0;
+}
+
 /* ------------------------------------------------------------------ *
  * What is being edited
  * ------------------------------------------------------------------ */
 
-/** The row and the selected range, or null when there is no band to show. */
+/** The row and the selected range, or null when there is nothing to show. */
 function findTarget(container) {
   const {
     view,
@@ -85,10 +130,18 @@ function findTarget(container) {
   return content ? { row, content, range, source, loaded } : null;
 }
 
-function releasePreviews() {
-  for (const span of model?.map.spans || []) {
-    if (span.pre) releasePreview(span.pre);
-  }
+function isShowing(target) {
+  return (
+    Boolean(model) &&
+    model.content === target.content &&
+    model.range === target.range &&
+    model.source === target.source
+  );
+}
+
+/** The first element showing block `index` of the message. */
+function blockElement(content, index) {
+  return content.querySelector(`:scope > .md-block[data-block="${index}"]`);
 }
 
 function watchRow(row) {
@@ -98,59 +151,116 @@ function watchRow(row) {
   rowObserver.observe(row);
 }
 
-function clear() {
-  stopGlide();
-  band?.remove();
-  band = null;
+function remap() {
+  const { text, parts } = shownDraft();
+  model.map = buildSourceMap(parts, text);
+  model.mapper = null;
+}
+
+function openModel(target) {
+  const blocks = sourceBlocks(target.source);
+  const base = blocks[target.range.start]?.start ?? 0;
+  openRegion({
+    content: target.content,
+    range: target.range,
+    blocks,
+    text: target.loaded,
+    base,
+  });
+  model = { ...target, base, map: null, mapper: null, typed: null, shift: 0, shifted: null };
+  remap();
+  watchRow(target.row);
+}
+
+/** Leave the message as it is saved: its own blocks, at their usual size. */
+function dropModel() {
   if (!model) return;
-  releasePreviews();
+  unshiftCode();
+  for (const span of model.map.spans) {
+    if (span.pre) releasePreview(span.pre);
+  }
+  closeRegion();
   watchRow(null);
   model = null;
 }
 
-/** Keep the model while it still describes `target`, otherwise build it again. */
-function useModel(target, input) {
-  if (
-    model &&
-    model.content === target.content &&
-    model.range === target.range &&
-    model.source === target.source
-  ) {
-    return;
-  }
-
-  stopGlide();
-  releasePreviews();
-  const blocks = sourceBlocks(target.source);
-  model = {
-    ...target,
-    base: blocks[target.range.start]?.start ?? 0,
-    map: buildSourceMap(target.content, target.source, blocks, target.range),
-    draft: null,
-    toLoaded: null,
-  };
-  // Loading the text may scroll the composer: that is not the user scrolling.
-  lastScrollTop = input.scrollTop;
-  watchRow(target.row);
+function removeMarks() {
+  band?.remove();
+  band = null;
+  caretMark?.remove();
+  caretMark = null;
+  caretPlace = '';
 }
 
-/** The part of the message's source the composer shows. */
-function sourceInView(input) {
-  const visible = visibleOffsets(input);
-  const draft = input.value;
-  if (model.draft !== draft) {
-    model.draft = draft;
-    model.toLoaded = draftToLoaded(model.loaded, draft);
+function clear() {
+  stopGlide();
+  if (model) {
+    const { content, range } = model;
+    if (content.isConnected) still(() => blockElement(content, range.start), dropModel);
+    else dropModel();
   }
+  removeMarks();
+}
+
+/** What the composer showed and where its cursor was, as offsets into the message. */
+function remembered() {
+  if (!model?.typed) return null;
+  const { text, visible, caret } = model.typed;
+  const toLoaded = draftToLoaded(model.loaded, text);
   return {
-    from: model.base + model.toLoaded(visible.start),
-    to: model.base + model.toLoaded(visible.end),
+    from: model.base + toLoaded(visible.start),
+    lead: visible.lead,
+    caret: model.base + toLoaded(caret),
   };
+}
+
+/**
+ * Show another selection, or the same one in a row that was rebuilt. The
+ * composer was reloaded from its top for a new selection; if what it showed
+ * before is still selected, it is scrolled back to it.
+ */
+function switchTo(target, input) {
+  stopGlide();
+
+  const reloaded = model?.range !== target.range;
+  const memory = reloaded && model?.source === target.source ? remembered() : null;
+  const base = sourceBlocks(target.source)[target.range.start]?.start ?? 0;
+  const limit = base + target.loaded.length;
+  const kept = Boolean(memory) && memory.from >= base && memory.from <= limit;
+
+  const anchor =
+    kept && band?.isConnected
+      ? () => band
+      : () => blockElement(target.content, target.range.start);
+
+  still(anchor, () => {
+    dropModel();
+    openModel(target);
+
+    if (reloaded) {
+      const caret = kept ? Math.round(memory.caret - base) : 0;
+      const at = Math.min(input.value.length, Math.max(0, caret));
+      input.setSelectionRange(at, at);
+      input.scrollTop = kept ? scrollTopAt(input, memory.from - base, memory.lead) : 0;
+    }
+    // Loading the text may scroll the composer: that is not the user scrolling.
+    lastScrollTop = input.scrollTop;
+    draw(input);
+  });
 }
 
 /* ------------------------------------------------------------------ *
  * Drawing
  * ------------------------------------------------------------------ */
+
+/** From an offset in the composer to one in the text shown, which may lag behind it. */
+function toShown(draft, offset) {
+  const { text } = shownDraft();
+  if (model.mapper?.draft !== draft || model.mapper.text !== text) {
+    model.mapper = { draft, text, map: draftToLoaded(text, draft) };
+  }
+  return model.mapper.map(offset);
+}
 
 /** Size every collapsed code block in view, and settle those that left it. */
 function fitPreviews(from, to) {
@@ -164,22 +274,168 @@ function fitPreviews(from, to) {
   }
 }
 
-function placeBand({ top, bottom }) {
-  const { row } = model;
-  const origin = row.getBoundingClientRect().top + row.clientTop;
-
-  if (band?.parentElement !== row) {
-    band?.remove();
-    band = document.createElement('div');
-    band.className = 'edit-viewport';
-    band.setAttribute('aria-hidden', 'true');
-    row.appendChild(band);
-  }
-  band.style.top = `${top - origin}px`;
-  band.style.height = `${bottom - top}px`;
+function markIn(row, existing, className) {
+  if (existing?.parentElement === row) return existing;
+  existing?.remove();
+  const mark = document.createElement('div');
+  mark.className = className;
+  mark.setAttribute('aria-hidden', 'true');
+  row.appendChild(mark);
+  return mark;
 }
 
-function update({ follow = false } = {}) {
+/** The whole region, for a draft with no text to be partly in view. */
+function wholeRegion() {
+  const { parts } = shownDraft();
+  if (!parts.length) return null;
+  return {
+    top: parts[0].element.getBoundingClientRect().top,
+    bottom: parts[parts.length - 1].element.getBoundingClientRect().bottom,
+  };
+}
+
+function placeBand(edges) {
+  if (!edges) {
+    band?.remove();
+    band = null;
+    return;
+  }
+  const { row } = model;
+  const origin = row.getBoundingClientRect().top + row.clientTop;
+  band = markIn(row, band, 'edit-viewport');
+  band.style.top = `${edges.top - origin}px`;
+  band.style.height = `${edges.bottom - edges.top}px`;
+}
+
+function draw(input) {
+  const draft = input.value;
+  if (showDraft(draft)) {
+    remap();
+    syncEditSelection();
+  }
+
+  const visible = visibleOffsets(input);
+  const caret =
+    input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd;
+  model.typed = { text: draft, visible, caret };
+
+  const from = toShown(draft, visible.start);
+  const to = toShown(draft, visible.end);
+  fitPreviews(from, to);
+  placeBand(rangeOnScreen(model.map, from, to) || wholeRegion());
+  placeCaret(input, toShown(draft, caret));
+}
+
+/* ------------------------------------------------------------------ *
+ * The cursor
+ * ------------------------------------------------------------------ */
+
+function unshiftCode() {
+  if (model?.shifted) {
+    model.shifted.style.position = '';
+    model.shifted.style.left = '';
+    model.shifted = null;
+  }
+  if (model) model.shift = 0;
+}
+
+/** How far to the side something at `left` must move to be inside `pre`. */
+function overshoot(pre, left) {
+  const edge = pre.getBoundingClientRect().left + pre.clientLeft;
+  const low = edge + px(getComputedStyle(pre).paddingLeft);
+  const high = edge + pre.clientWidth - CARET_MARGIN_PX;
+  if (left < low) return left - low;
+  return left > high ? left - high : 0;
+}
+
+/**
+ * Bring a cursor beyond the side of its code block into view, and return it
+ * where it ends up. An expanded block scrolls. A collapsed one may not be
+ * scrolled, so its code is moved aside, for as long as the cursor is in it.
+ */
+function revealCaret(caret) {
+  const { pre } = caret;
+  const code = pre.querySelector('code');
+
+  if (!pre.classList.contains('collapsed') || !code) {
+    unshiftCode();
+    const before = pre.scrollLeft;
+    const delta = overshoot(pre, caret.left);
+    if (delta) pre.scrollLeft = before + delta;
+    return { ...caret, left: caret.left - (pre.scrollLeft - before) };
+  }
+
+  const unmoved = caret.left - px(code.style.left);
+  if (model.shifted !== code) {
+    // The same block, rendered again, stays where it was.
+    const carried = model.shifted && !model.shifted.isConnected ? model.shift : 0;
+    unshiftCode();
+    model.shifted = code;
+    model.shift = carried;
+  }
+  model.shift = Math.max(0, model.shift + overshoot(pre, unmoved - model.shift));
+  code.style.position = model.shift ? 'relative' : '';
+  code.style.left = model.shift ? `${-model.shift}px` : '';
+  return { ...caret, left: unmoved - model.shift };
+}
+
+function hideCaret() {
+  caretMark?.remove();
+  caretMark = null;
+  caretPlace = '';
+}
+
+/** Draw the cursor as tall, thick, slanted and coloured as the text it is in. */
+function placeCaret(input, offset) {
+  if (document.activeElement !== input) {
+    hideCaret();
+    return;
+  }
+
+  const { text, parts } = shownDraft();
+  let caret = caretOnScreen(model.map, text, offset, parts[0]?.element);
+  if (caret?.pre) caret = revealCaret(caret);
+  else unshiftCode();
+  if (!caret) {
+    hideCaret();
+    return;
+  }
+
+  const { row } = model;
+  const box = row.getBoundingClientRect();
+  const style = getComputedStyle(caret.element);
+  const width = Math.max(2, Math.round(px(style.fontSize) / 9));
+  const left = caret.left - box.left - row.clientLeft - width / 2;
+  const top = caret.top - box.top - row.clientTop;
+
+  caretMark = markIn(row, caretMark, 'edit-caret');
+  caretMark.style.left = `${left}px`;
+  caretMark.style.top = `${top}px`;
+  caretMark.style.width = `${width}px`;
+  caretMark.style.height = `${caret.height}px`;
+  caretMark.style.background = style.color;
+  caretMark.style.transform = style.fontStyle === 'italic' ? 'skewX(-10deg)' : '';
+
+  // Like any cursor, it stays lit while it moves.
+  const place = `${Math.round(left)}:${Math.round(top)}:${offset}`;
+  if (place !== caretPlace) {
+    caretPlace = place;
+    for (const animation of caretMark.getAnimations?.() || []) animation.currentTime = 0;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Updating
+ * ------------------------------------------------------------------ */
+
+function isBandAway(container) {
+  if (!band) return false;
+  const view = container.getBoundingClientRect();
+  const box = band.getBoundingClientRect();
+  return box.bottom <= view.top || box.top >= view.bottom;
+}
+
+function update({ follow = false, hold = false } = {}) {
   const container = $('#chat-container');
   const input = $('#chat-input');
   const target = container && input ? findTarget(container) : null;
@@ -189,35 +445,38 @@ function update({ follow = false } = {}) {
   }
 
   wire(container, input);
-  useModel(target, input);
+  if (!isShowing(target)) {
+    switchTo(target, input);
+    return;
+  }
 
-  // A message with no text has nothing to show a part of.
-  if (!model.map.spans.length) {
-    band?.remove();
-    band = null;
+  // Text about to be rendered changes the message's height: hold the band too.
+  if (hold || input.value !== shownDraft().text) {
+    stopGlide();
+    still(
+      () => band,
+      () => draw(input),
+    );
+    if (scrollSyncOn() && isBandAway(container)) startGlide(container, input);
     return;
   }
 
   const following = follow && scrollSyncOn();
   if (following) holdScrollAnchoring(container);
-
-  const { from, to } = sourceInView(input);
-  fitPreviews(from, to);
-  placeBand(rangeOnScreen(model.map, from, to));
-
+  draw(input);
   if (following) startGlide(container, input);
 }
 
 /** Update once in the next frame, however many events ask for it. */
-function schedule({ follow = false } = {}) {
+function schedule({ follow = false, hold = false } = {}) {
   if (!model) return;
-  followQueued = followQueued || follow;
+  queued = { follow: queued.follow || follow, hold: queued.hold || hold };
   if (frame) return;
   frame = requestAnimationFrame(() => {
-    const queued = followQueued;
+    const options = queued;
     frame = 0;
-    followQueued = false;
-    update({ follow: queued });
+    queued = { follow: false, hold: false };
+    update(options);
   });
 }
 
@@ -256,7 +515,7 @@ function glideGoal(container, input) {
 }
 
 function startGlide(container, input) {
-  if (glide) return;
+  if (glide || !band) return;
 
   if (reducedMotion()) {
     container.scrollTop = glideGoal(container, input);
@@ -309,7 +568,15 @@ function wire(container, input) {
     },
     { passive: true },
   );
-  input.addEventListener('input', () => schedule());
+  input.addEventListener('input', () => schedule({ hold: true }));
+
+  // The cursor moving. Not every browser reports it as `selectionchange`.
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement === input) schedule();
+  });
+  for (const type of ['keyup', 'pointerup', 'focus', 'blur']) {
+    input.addEventListener(type, () => schedule());
+  }
 
   if (typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(() => {
@@ -332,8 +599,13 @@ function wire(container, input) {
   }
 }
 
-/** Bring the band in line with the edit in progress, or remove it. */
+/** Bring everything in line with the edit in progress, or remove it. */
 export function syncEditViewport() {
   update();
+}
+
+/** Math or code finished typesetting: show the draft that was waiting for it, if any. */
+export function typesetEditDraft(entries) {
+  if (draftTypeset(entries)) update({ hold: true });
 }
 

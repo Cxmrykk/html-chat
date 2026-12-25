@@ -156,6 +156,9 @@ function installChatPrewarm() {
  * does not navigate. Ctrl/Cmd+Click keeps its copy meaning. Only the message's
  * own top-level blocks count, never something nested inside one.
  *
+ * On any other message, Alt+Click on a block starts an edit with that block
+ * already selected.
+ *
  * The native default is cancelled on `mousedown`, not just on `click`: that is
  * where the browser starts a text selection, extends it (Shift+Click), or grows
  * it on a double or triple click. `user-select: none` does not stop a
@@ -172,19 +175,35 @@ function installEditSelection() {
     !(event.ctrlKey || event.metaKey) &&
     event.target.closest('.msg.editing > .msg-content');
 
+  /** The block an Alt+Click would start editing, if any. */
+  const blockToEdit = (event) =>
+    event.altKey && !event.ctrlKey && !event.metaKey
+      ? event.target.closest('.msg:not(.thinking):not(.editing) > .msg-content > .md-block')
+      : null;
+
   container.addEventListener('mousedown', (event) => {
-    if (event.button !== 0 || !inEditedContent(event)) return;
-    event.preventDefault();
+    if (event.button !== 0) return;
+    if (inEditedContent(event) || blockToEdit(event)) event.preventDefault();
   });
 
   container.addEventListener('click', (event) => {
     const content = inEditedContent(event);
-    if (!content) return;
-    event.preventDefault();
+    if (content) {
+      event.preventDefault();
+      const block = event.target.closest('.md-block');
+      if (!block || block.parentElement !== content) return;
+      runCommand('message.selectBlock', contextFor(block, event));
+      return;
+    }
 
-    const block = event.target.closest('.md-block');
-    if (!block || block.parentElement !== content) return;
-    runCommand('message.selectBlock', contextFor(block, event));
+    const block = blockToEdit(event);
+    if (!block) return;
+    event.preventDefault();
+    // Read first: starting the edit rebuilds the row. If the edit does not
+    // start (the user keeps another one), the selection does nothing either.
+    const context = contextFor(block, event);
+    runCommand('message.edit', context);
+    runCommand('message.selectBlock', context);
   });
 }
 
@@ -193,7 +212,7 @@ function installEditSelection() {
  * where it is on screen; a collapsing block's preview lands where the click
  * was, room permitting (`ui/code-collapse.js`). Not inside the message being
  * edited: there a click picks the block to edit, and the view must stay
- * exactly as it was.
+ * exactly as it was. Nor with Alt held, which starts an edit.
  *
  * A collapsed block cannot be scrolled by the user, so every click on it is
  * a toggle. An expanded block may scroll sideways: a click on its scrollbar
@@ -201,7 +220,7 @@ function installEditSelection() {
  */
 function installCodeCollapseDelegation() {
   document.addEventListener('click', (event) => {
-    if (event.ctrlKey || event.metaKey) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     const pre = event.target.closest('pre.collapsible-code');
     if (!pre) return;
     if (event.target.closest('.msg.editing > .msg-content')) return;
@@ -481,3 +500,4 @@ export function installEventHandlers() {
   installModifierTracking();
   installEditorBindings();
 }
+

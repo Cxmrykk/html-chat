@@ -22,7 +22,8 @@ import { fillPieces, typesetWithin } from './typeset.js';
  *
  * A reply that streams in is patched block by block (`streamMarkdownInto`).
  * Its unfinished states are never cached: each would be a copy of the whole
- * reply, and together they would push out everything worth keeping.
+ * reply, and together they would push out everything worth keeping. The same
+ * goes for text being edited (`draftBlocks`, `draftBlockHTML`).
  */
 
 /*
@@ -277,6 +278,25 @@ export function renderMarkdownBlocks(content) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Text being edited
+ * ------------------------------------------------------------------ */
+
+/** `sourceBlocks` for text that changes with every key: nothing is cached. */
+export function draftBlocks(source) {
+  return source.trim() ? computeSourceBlocks(source) : [];
+}
+
+/**
+ * One block of `draftBlocks(source)` as HTML, without its wrapper. Unlike text
+ * that streams in, its code keeps its slots: the user is looking right at it.
+ */
+export function draftBlockHTML(block, source) {
+  return fillPieces(
+    block.token ? parseToken(block.token) : marked.parse(displayContentOf(source)),
+  );
+}
+
+/* ------------------------------------------------------------------ *
  * Streaming
  * ------------------------------------------------------------------ */
 
@@ -399,3 +419,4 @@ export function finishContent(content, { urgent = true } = {}) {
     return [];
   }
 }
+

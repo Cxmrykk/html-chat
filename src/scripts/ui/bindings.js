@@ -20,7 +20,11 @@ import {
 import { renderConnectionForm } from './components/connection-form.js';
 import { syncAttachmentImages, syncExpandedImage } from './components/attachments.js';
 import { syncEditSelection } from './components/edit-selection.js';
-import { syncEditViewport } from './components/edit-viewport.js';
+import {
+  connectEditViewport,
+  syncEditViewport,
+  typesetEditDraft,
+} from './components/edit-viewport.js';
 import { showNotice } from './components/notice.js';
 import {
   renderChatView,
@@ -31,6 +35,7 @@ import {
   scrollToBottom,
   renderedFrom,
   removeRowsFrom,
+  keepStill,
 } from './views/chat-view.js';
 import { renderSettingsView } from './views/settings-view.js';
 import { renderChatsView } from './views/chats-view.js';
@@ -68,7 +73,10 @@ function showChats() {
   shownKey = chatsKey();
 }
 
-/** The overlays of an edit. The band goes first: it may resize code blocks. */
+/**
+ * Everything drawn over an edit. The composer's side goes first: it renders
+ * the draft and may resize code blocks, which the selection then goes around.
+ */
 function syncEditOverlays() {
   syncEditViewport();
   syncEditSelection();
@@ -178,9 +186,12 @@ function flushTypeset() {
   const entries = queuedTypeset;
   queuedTypeset = [];
   applyTypesetToView(entries);
+  typesetEditDraft(entries);
 }
 
 export function installBindings() {
+  connectEditViewport({ keepStill });
+
   on(EVENTS.CHATS, () => {
     renderChatList();
     if (state.session.view === 'chats') showChats();

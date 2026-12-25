@@ -2,14 +2,15 @@ import { lastAtMost } from '../core/bisect.js';
 import { codeGeometry } from './code-collapse.js';
 
 /**
- * Where a message's source text sits on screen, for any fractional offset.
+ * Where a markdown source sits on screen, for any fractional offset.
  *
- * The selected blocks are cut into spans, each a run of the source and the
+ * Its rendered blocks are cut into spans, each a run of the source and the
  * stretch of the page it was rendered to:
  *
  *   - code: `{ start, end, pre, count, lineStarts }`, exact to the line;
- *   - flow: `{ start, end, from, to }`, spread evenly between two edges
- *     (`{ element, side }`).
+ *   - flow: `{ start, end, from, to, element, after, before }`, spread evenly
+ *     between two edges (`{ element, side }`). `element` holds its text: all
+ *     of it, or what lies after and before the code blocks named.
  *
  * List items and table rows get spans of their own, so a long list or table
  * stays accurate throughout. Offsets between two spans fall between them on
@@ -40,7 +41,7 @@ function indexLines(source) {
 }
 
 function trimmedEnd(source, start, end) {
-  let at = end;
+  let at = Math.min(end, source.length);
   while (at > start && /\s/.test(source[at - 1])) at--;
   return at;
 }
@@ -76,8 +77,18 @@ function createBuilder(source) {
   /** The first line no code block has claimed yet. */
   let unclaimed = 0;
 
-  const addFlow = (start, end, from, to) => {
-    if (end > start) spans.push({ start, end, from, to });
+  /** Text of `element`, after one code block in it and before another, if named. */
+  const addFlow = (start, end, element, after = null, before = null) => {
+    if (end <= start) return;
+    spans.push({
+      start,
+      end,
+      element,
+      after,
+      before,
+      from: after ? { element: after, side: 'bottom' } : { element, side: 'top' },
+      to: before ? { element: before, side: 'top' } : { element, side: 'bottom' },
+    });
   };
 
   const addCode = (pre, { line, count }, limit) => {
@@ -95,27 +106,27 @@ function createBuilder(source) {
   const addElement = (element, start, end) => {
     if (end <= start) return;
     let at = start;
-    let edge = { element, side: 'top' };
+    let after = null;
 
     for (const pre of element.querySelectorAll('pre')) {
       const first = Math.max(unclaimed, lastAtMost(starts, at));
       const found = findCode(pre, lines, first, lastAtMost(starts, end - 1));
       if (!found) continue;
-      addFlow(at, starts[found.line], edge, { element: pre, side: 'top' });
+      addFlow(at, starts[found.line], element, after, pre);
       at = addCode(pre, found, end);
-      edge = { element: pre, side: 'bottom' };
+      after = pre;
     }
 
-    addFlow(at, end, edge, { element, side: 'bottom' });
+    addFlow(at, end, element, after);
   };
 
-  const addList = (element, block, end) => {
+  const addList = (element, part, end) => {
     const list = element.firstElementChild;
     const items = [...(list?.children || [])].filter((child) => child.tagName === 'LI');
-    const tokens = block.token.items || [];
+    const tokens = part.token.items || [];
     if (!items.length || items.length !== tokens.length) return false;
 
-    let at = block.start;
+    let at = part.start;
     tokens.forEach((item, i) => {
       const stop = i === tokens.length - 1 ? end : Math.min(end, at + item.raw.length);
       addElement(items[i], at, trimmedEnd(source, at, stop));
@@ -124,32 +135,28 @@ function createBuilder(source) {
     return true;
   };
 
-  const addTable = (element, block, end) => {
+  const addTable = (element, part, end) => {
     const rows = [...element.querySelectorAll('tr')];
-    const first = lastAtMost(starts, block.start);
-    const last = lastAtMost(starts, Math.max(block.start, end - 1));
+    const first = lastAtMost(starts, part.start);
+    const last = lastAtMost(starts, Math.max(part.start, end - 1));
     // The header, the line of dashes under it, then one line per row.
     if (!rows.length || last - first !== rows.length) return false;
 
     rows.forEach((row, i) => {
       const line = i === 0 ? first : first + i + 1;
-      addFlow(
-        starts[line],
-        starts[line] + lines[line].length,
-        { element: row, side: 'top' },
-        { element: row, side: 'bottom' },
-      );
+      addFlow(starts[line], starts[line] + lines[line].length, row);
     });
     return true;
   };
 
   return {
-    addBlock(element, block) {
-      const end = trimmedEnd(source, block.start, block.end);
-      const type = block.token?.type;
-      if (type === 'list' && addList(element, block, end)) return;
-      if (type === 'table' && addTable(element, block, end)) return;
-      addElement(element, block.start, end);
+    addPart(part) {
+      const { element } = part;
+      const end = trimmedEnd(source, part.start, part.end);
+      const type = part.token?.type;
+      if (type === 'list' && addList(element, part, end)) return;
+      if (type === 'table' && addTable(element, part, end)) return;
+      addElement(element, part.start, end);
     },
     finish() {
       return { spans, starts: spans.map((span) => span.start) };
@@ -158,15 +165,12 @@ function createBuilder(source) {
 }
 
 /**
- * The spans of the blocks in `range`, rendered inside `content`. `blocks` are
- * the message's (`sourceBlocks` in `ui/markdown.js`).
+ * The spans of `source`, rendered as `parts`: one per top-level block, in
+ * order, each `{ element, start, end, token }`.
  */
-export function buildSourceMap(content, source, blocks, range) {
-  const elements = [...content.children].filter((child) => child.classList.contains('md-block'));
+export function buildSourceMap(parts, source) {
   const builder = createBuilder(source);
-  for (let i = range.start; i <= range.end; i++) {
-    if (blocks[i] && elements[i]) builder.addBlock(elements[i], blocks[i]);
-  }
+  for (const part of parts) builder.addPart(part);
   return builder.finish();
 }
 

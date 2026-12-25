@@ -1,7 +1,8 @@
 import { lastAtMost } from '../core/bisect.js';
 
 /**
- * Which part of a textarea's text is in view, as fractional character offsets.
+ * Which part of a textarea's text is in view, as fractional character
+ * offsets, and how far to scroll it to bring an offset to its top.
  *
  * A textarea does not say where its lines are, so its text is laid out again
  * in a hidden mirror with the same font and width: one element per line of
@@ -119,22 +120,9 @@ function measure() {
   }
 }
 
-/** The offset of the character at `y` pixels into the text. */
-function offsetAt(y) {
-  const last = lines.length - 1;
-  if (y <= 0) return 0;
-  if (y >= tops[last + 1]) return text.length;
-
-  const line = Math.min(last, Math.max(0, lastAtMost(tops, y)));
-  const height = tops[line + 1] - tops[line];
-  const length = lines[line].length + (line < last ? 1 : 0);
-  return starts[line] + (height > 0 ? (length * (y - tops[line])) / height : 0);
-}
-
-/** `{ start, end }`: the part of `input`'s text that is scrolled into view. */
-export function visibleOffsets(input) {
+/** Bring the mirror in line with `input`. Returns the input's top padding. */
+function layOut(input) {
   ensureMirror();
-
   const style = getComputedStyle(input);
   const width = Math.max(
     0,
@@ -143,8 +131,53 @@ export function visibleOffsets(input) {
   const relooked = syncLook(style, width);
   const retyped = syncText(input.value);
   if (relooked || retyped) measure();
+  return px(style.paddingTop);
+}
 
-  const top = input.scrollTop - px(style.paddingTop);
-  return { start: offsetAt(top), end: offsetAt(top + input.clientHeight) };
+/** The characters of a line, its line break included. */
+function lengthOf(line) {
+  return lines[line].length + (line < lines.length - 1 ? 1 : 0);
+}
+
+/** The offset of the character at `y` pixels into the text. */
+function offsetAt(y) {
+  const last = lines.length - 1;
+  if (y <= 0) return 0;
+  if (y >= tops[last + 1]) return text.length;
+
+  const line = Math.min(last, Math.max(0, lastAtMost(tops, y)));
+  const height = tops[line + 1] - tops[line];
+  return starts[line] + (height > 0 ? (lengthOf(line) * (y - tops[line])) / height : 0);
+}
+
+/** The reverse of `offsetAt`. */
+function yOf(offset) {
+  if (offset <= 0) return 0;
+  if (offset >= text.length) return tops[lines.length];
+
+  const line = Math.max(0, lastAtMost(starts, offset));
+  const length = lengthOf(line);
+  const height = tops[line + 1] - tops[line];
+  return tops[line] + (length > 0 ? (height * (offset - starts[line])) / length : 0);
+}
+
+/**
+ * The part of `input`'s text that is scrolled into view: `{ start, end,
+ * lead }`. `lead` is how much padding shows above the text, as a negative
+ * number of pixels.
+ */
+export function visibleOffsets(input) {
+  const top = input.scrollTop - layOut(input);
+  return {
+    start: offsetAt(top),
+    end: offsetAt(top + input.clientHeight),
+    lead: Math.min(0, top),
+  };
+}
+
+/** The scroll position at which `visibleOffsets` gives `start` and `lead`. */
+export function scrollTopAt(input, start, lead = 0) {
+  const padding = layOut(input);
+  return Math.max(0, yOf(start) + lead + padding);
 }
 
