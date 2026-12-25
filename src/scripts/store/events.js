@@ -38,4 +38,14 @@ export const EVENTS = {
   MODELS: 'models',
   /** The text typed into the chat search changed. */
   SEARCH: 'search',
+  /**
+   * Math or code finished typesetting in the background. Payload:
+   * { entries }, a list of `[key, html]` (see `services/typesetter.js`).
+   */
+  TYPESET: 'typeset',
+  /**
+   * A background save failed: what is on screen is not what is stored.
+   * Payload: { what }.
+   */
+  SAVE_FAILED: 'save:failed',
 };

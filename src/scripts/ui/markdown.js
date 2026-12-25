@@ -1,24 +1,28 @@
-import { marked, Prism, renderMathInElement } from '../vendor/index.js';
+import { marked } from '../vendor/index.js';
 import { escapeHTML } from '../core/format.js';
 import { fenceFor } from '../core/tools.js';
 import { createLRU, weighStrings } from '../core/lru.js';
 import { state } from '../store/state.js';
 import { pickBoolean, pickInteger } from '../core/values.js';
 import { GLOBAL_SETTINGS } from '../core/settings-schema.js';
-import { setupCollapsibleCode, syncCodeOverlays } from './code-collapse.js';
+import { setupCollapsibleCode } from './code-collapse.js';
+import { fillPieces, typesetWithin } from './typeset.js';
 
 /**
- * Markdown rendering plus the KaTeX/Prism post-pass.
+ * Markdown rendering.
  *
  * See AGENT.md §5: output is not sanitised, deliberately.
  *
- * Everything here is memoised. Markdown output depends on the source alone,
- * so it is cached by source text; a message body is cached whole, and each
- * of its blocks too, so a reply that streams in only parses its newest block
- * again. The math and highlighting pass is also deterministic, so its result
- * is cached by the HTML it was run on (`cachedEnhancement`): a message seen
- * before is put back already typeset. Only code collapsing, which carries
- * the user's open/closed state, runs every time.
+ * Parsing is quick and happens here. Math and highlighting are slow and do
+ * not: each formula and code block is written as a slot that is readable at
+ * once and typeset in the background (`ui/typeset.js`).
+ *
+ * Output depends on the source alone, so it is memoised with its slots still
+ * open, and they are filled on the way out with whatever is known by then.
+ *
+ * A reply that streams in is patched block by block (`streamMarkdownInto`).
+ * Its unfinished states are never cached: each would be a copy of the whole
+ * reply, and together they would push out everything worth keeping.
  */
 
 /*
@@ -28,27 +32,11 @@ import { setupCollapsibleCode, syncCodeOverlays } from './code-collapse.js';
  */
 export { codeCollapseState, restoreCodeCollapseState, syncCodeOverlays } from './code-collapse.js';
 
-// Switch to 'mathml' to drop the KaTeX font payload entirely.
-const MATH_OUTPUT = 'htmlAndMathml';
-
-const MATH_DELIMITERS = [
-  { left: '$$', right: '$$', display: true },
-  { left: '$', right: '$', display: false },
-];
-
-/** Marks a content node whose math and code are already done. */
-export const ENHANCED_ATTR = 'data-enhanced';
-
-/** What the post-pass leaves behind: if none of it is there, it changed nothing. */
-const ENHANCED_MARKUP =
-  '.katex, .katex-error, .token, pre[class*="language-"], code[class*="language-"]';
-
 /** Caches, sized in characters. */
 const markdownCache = createLRU({ maxEntries: 5000, maxWeight: 8_000_000, weigh: weighStrings });
 const tokenCache = createLRU({ maxEntries: 20000, maxWeight: 8_000_000, weigh: weighStrings });
 const bodyCache = createLRU({ maxEntries: 5000, maxWeight: 16_000_000, weigh: weighStrings });
 const blocksCache = createLRU({ maxEntries: 64, weigh: () => 1 });
-const enhancedCache = createLRU({ maxEntries: 5000, maxWeight: 32_000_000, weigh: weighStrings });
 
 /**
  * Chats from before tool calling hold code the model wrote as `<run>` text.
@@ -57,9 +45,24 @@ const enhancedCache = createLRU({ maxEntries: 5000, maxWeight: 32_000_000, weigh
  */
 const LEGACY_RUN_BLOCK = /<run>([\s\S]*?)<\/run>/g;
 
-// Claim `$...$` spans before marked can mangle them; auto-render handles the
-// actual typesetting once the HTML is in the document.
+/* ------------------------------------------------------------------ *
+ * Slots
+ * ------------------------------------------------------------------ */
+
+/**
+ * Set while rendering text that is still arriving. Its code is left plain:
+ * highlighting a block again for every few characters would be wasted.
+ */
+let drafting = false;
+
+/** The attribute order matters: `ui/typeset.js` finds slots by it. */
+function slotHTML(tag, className, piece, source) {
+  const attribute = piece ? ` data-piece="${piece}"` : '';
+  return `<${tag} class="${className}"${attribute}>${escapeHTML(source)}</${tag}>`;
+}
+
 marked.use({
+  // Claim `$...$` spans before marked can mangle them.
   extensions: [
     {
       name: 'math',
@@ -69,17 +72,39 @@ marked.use({
       },
       tokenizer(src) {
         const block = /^\$\$([\s\S]+?)\$\$/.exec(src);
-        if (block) return { type: 'math', raw: block[0], text: block[1] };
-        const inline = /^\$([^\s$](?:\\.|[^$\n])*?)\$/.exec(src);
-        if (inline) return { type: 'math', raw: inline[0], text: inline[1] };
+        if (block) return { type: 'math', raw: block[0], display: true };
+        const inline = /^\$((?:\\.|[^$\n\\])+?)\$/.exec(src);
+        if (inline && inline[1].trim()) return { type: 'math', raw: inline[0], display: false };
         return undefined;
       },
       renderer(token) {
-        return escapeHTML(token.raw);
+        return slotHTML('span', 'math-slot', token.display ? 'display' : 'inline', token.raw);
       },
     },
   ],
+  renderer: {
+    code(code, infostring) {
+      const text = `${code.replace(/\n$/, '')}\n`;
+      const [name] = /^\S*/.exec(infostring || '');
+      if (!name) return `<pre><code>${escapeHTML(text)}</code></pre>\n`;
+
+      const language = /^[\w-]+$/.test(name) ? name.toLowerCase() : 'none';
+      const className = `language-${language}`;
+      const piece = drafting || language === 'none' ? '' : `code:${language}`;
+      return `<pre class="${className}" tabindex="0">${slotHTML('code', className, piece, text)}</pre>\n`;
+    },
+  },
 });
+
+/** Run `render` as for text that is still arriving. */
+function asDraft(render) {
+  drafting = true;
+  try {
+    return render();
+  } finally {
+    drafting = false;
+  }
+}
 
 /** Present legacy `<run>` blocks as fenced JavaScript. Display only. */
 function displayContentOf(content) {
@@ -92,11 +117,20 @@ function displayContentOf(content) {
   });
 }
 
-export function renderMarkdown(content) {
-  const source = content || '';
+/** A whole source as HTML, its slots open. */
+function markdownSlots(source) {
   const hit = markdownCache.get(source);
   if (hit !== undefined) return hit;
   return markdownCache.set(source, marked.parse(displayContentOf(source)));
+}
+
+/** `draft` is for text that is still arriving: nothing is cached. */
+export function renderMarkdown(content, { draft = false } = {}) {
+  const source = content || '';
+  const html = draft
+    ? asDraft(() => marked.parse(displayContentOf(source)))
+    : markdownSlots(source);
+  return fillPieces(html);
 }
 
 /* ------------------------------------------------------------------ *
@@ -200,18 +234,25 @@ export function sourceBlocks(content) {
   return blocksCache.set(source, computeSourceBlocks(source));
 }
 
-function renderToken(token) {
+function parseToken(token) {
+  try {
+    return marked.parser([token]);
+  } catch (error) {
+    console.warn('Failed to render a markdown block:', error);
+    return `<pre>${escapeHTML(token.raw)}</pre>`;
+  }
+}
+
+/** One finished block as HTML, its slots open. */
+function tokenSlots(token) {
   const key = `${token.type}\u0000${token.raw}`;
   const hit = tokenCache.get(key);
   if (hit !== undefined) return hit;
-  let html;
-  try {
-    html = marked.parser([token]);
-  } catch (error) {
-    console.warn('Failed to render a markdown block:', error);
-    html = `<pre>${escapeHTML(token.raw)}</pre>`;
-  }
-  return tokenCache.set(key, html);
+  return tokenCache.set(key, parseToken(token));
+}
+
+function wrapBlock(inner, index) {
+  return `<div class="md-block" data-block="${index}">${inner}</div>`;
 }
 
 /**
@@ -223,19 +264,97 @@ function renderToken(token) {
  */
 export function renderMarkdownBlocks(content) {
   const source = typeof content === 'string' ? content : '';
-  const hit = bodyCache.get(source);
-  if (hit !== undefined) return hit;
-  const html = sourceBlocks(source)
-    .map((block, index) => {
-      const inner = block.token ? renderToken(block.token) : renderMarkdown(source);
-      return `<div class="md-block" data-block="${index}">${inner}</div>`;
-    })
-    .join('');
-  return bodyCache.set(source, html);
+  let html = bodyCache.get(source);
+  if (html === undefined) {
+    html = sourceBlocks(source)
+      .map((block, index) =>
+        wrapBlock(block.token ? tokenSlots(block.token) : markdownSlots(source), index),
+      )
+      .join('');
+    bodyCache.set(source, html);
+  }
+  return fillPieces(html);
 }
 
 /* ------------------------------------------------------------------ *
- * Post-pass
+ * Streaming
+ * ------------------------------------------------------------------ */
+
+/**
+ * How many blocks at the end may still change as text arrives. The last one
+ * is unfinished, and what follows a list may turn out to belong to it ("2"
+ * becoming "2. next"), so the one before it is not settled either.
+ */
+const UNSETTLED_BLOCKS = 2;
+
+/** host element -> { source, blocks, parts: [{ html, nodes }] } */
+const streams = new WeakMap();
+
+/** The blocks of `source`, and how many of them are unchanged since `memo`. */
+function streamedBlocks(source, memo) {
+  if (memo && memo.blocks.length > UNSETTLED_BLOCKS && source.startsWith(memo.source)) {
+    const kept = memo.blocks.length - UNSETTLED_BLOCKS;
+    const from = memo.blocks[kept].start;
+    const tail = computeSourceBlocks(source.slice(from));
+    if (tail.every((block) => block.token)) {
+      const moved = tail.map(({ start, end, token }) => ({
+        start: start + from,
+        end: end + from,
+        token,
+      }));
+      return { blocks: [...memo.blocks.slice(0, kept), ...moved], kept };
+    }
+  }
+  return { blocks: source.trim() ? computeSourceBlocks(source) : [], kept: 0 };
+}
+
+function streamedBlockHTML(block, source, last) {
+  if (!block.token) return renderMarkdown(source, { draft: true });
+  return fillPieces(last ? asDraft(() => parseToken(block.token)) : tokenSlots(block.token));
+}
+
+/**
+ * Show `source`, text that is still arriving, in `host`. Only the blocks that
+ * changed since the last call are parsed and replaced, so a long reply costs
+ * no more per update than a short one. Finished blocks are typeset as soon as
+ * the next one begins. `wrap` puts each block in the wrapper
+ * `renderMarkdownBlocks` uses.
+ */
+export function streamMarkdownInto(host, content, { wrap = true } = {}) {
+  const source = content || '';
+  const memo = streams.get(host);
+  if (!memo) host.textContent = '';
+
+  const known = memo?.parts || [];
+  const { blocks, kept } = streamedBlocks(source, memo);
+  const parts = known.slice(0, kept);
+  for (let i = kept; i < blocks.length; i++) {
+    const inner = streamedBlockHTML(blocks[i], source, i === blocks.length - 1);
+    parts.push({ html: wrap ? wrapBlock(inner, i) : inner, nodes: [] });
+  }
+
+  let same = kept;
+  while (same < parts.length && known[same]?.html === parts[same].html) {
+    parts[same] = known[same];
+    same++;
+  }
+
+  for (let i = same; i < known.length; i++) {
+    for (const node of known[i].nodes) node.remove();
+  }
+  for (let i = same; i < parts.length; i++) {
+    const template = document.createElement('template');
+    template.innerHTML = parts[i].html;
+    parts[i].nodes = [...template.content.childNodes];
+    typesetWithin(template.content);
+    host.append(template.content);
+  }
+
+  streams.set(host, { source, blocks, parts });
+}
+
+/* ------------------------------------------------------------------ *
+ * Code blocks
  * ------------------------------------------------------------------ */
 
 function collapseOptions() {
@@ -260,60 +379,23 @@ function collapseOptions() {
   };
 }
 
-function typeset(element) {
+/**
+ * What a message's content node needs once it is in the page: its open slots
+ * typeset, and its long code blocks made collapsible. Returns the blocks
+ * whose overlay needs placing: the caller passes them, together with any
+ * other rows', to `syncCodeOverlays`.
+ *
+ * A message being edited is treated exactly like any other: editing must not
+ * change how the transcript looks, so long code blocks stay collapsible (and
+ * collapsed) there too.
+ */
+export function finishContent(content, { urgent = true } = {}) {
+  if (!content) return [];
+  typesetWithin(content, { urgent });
   try {
-    renderMathInElement(element, {
-      delimiters: MATH_DELIMITERS,
-      output: MATH_OUTPUT,
-      throwOnError: false,
-    });
-    Prism.highlightAllUnder(element);
-  } catch (error) {
-    console.warn('Failed to enhance markdown (math/highlighting):', error);
-  }
-}
-
-function collapsible(element) {
-  try {
-    return setupCollapsibleCode(element, collapseOptions());
+    return setupCollapsibleCode(content, collapseOptions());
   } catch (error) {
     console.warn('Failed to set up collapsible code:', error);
     return [];
   }
-}
-
-/** The typeset HTML for `raw`, if it was typeset before. */
-export function cachedEnhancement(raw) {
-  return typeof raw === 'string' ? enhancedCache.get(raw) : undefined;
-}
-
-/**
- * Typeset math and highlight code in a message's content node, unless that
- * is done already, and remember the result under `raw`, the HTML it was put
- * in with. Then make its long code blocks collapsible. Returns the blocks
- * whose overlay needs placing: the caller passes them, together with any
- * other rows', to `syncCodeOverlays`.
- *
- * A message being edited is enhanced exactly like any other: editing must not
- * change how the transcript looks, so long code blocks stay collapsible (and
- * collapsed) there too.
- */
-export function enhanceContent(content, raw) {
-  if (!content) return [];
-  if (!content.hasAttribute(ENHANCED_ATTR)) {
-    typeset(content);
-    content.setAttribute(ENHANCED_ATTR, '');
-    // An image opened inside the body must not be remembered as open.
-    if (typeof raw === 'string' && !content.querySelector('.expanded, .has-expanded')) {
-      enhancedCache.set(raw, content.querySelector(ENHANCED_MARKUP) ? content.innerHTML : raw);
-    }
-  }
-  return collapsible(content);
-}
-
-/** The whole post-pass on any element, with nothing cached. */
-export function enhance(element) {
-  if (!element) return;
-  typeset(element);
-  syncCodeOverlays(collapsible(element));
 }

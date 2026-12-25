@@ -17,13 +17,14 @@ import { attachmentsOf, attachmentNote } from '../../core/attachments.js';
 import {
   renderMarkdown,
   renderMarkdownBlocks,
-  enhanceContent,
-  cachedEnhancement,
+  streamMarkdownInto,
+  finishContent,
   syncCodeOverlays,
   codeCollapseState,
   restoreCodeCollapseState,
-  ENHANCED_ATTR,
 } from '../markdown.js';
+import { typesetWithin } from '../typeset.js';
+import { fromHTML } from '../dom.js';
 import { rowAt } from '../rows.js';
 import { attachmentsHTML, attachmentItemHTML } from './attachments.js';
 import {
@@ -48,10 +49,14 @@ import {
 
 /**
  * A single message row: its markup and its in-place updates.
+ *
+ * Markup is complete and readable on its own. Once a row is in the page it is
+ * finished (`finishRow`): its math and code are typeset in the background,
+ * and its long code blocks become collapsible.
  */
 
-/** row -> the HTML its content was built from, until it is typeset. */
-const rawOfRow = new WeakMap();
+/** Marks a content node that has been finished. */
+const FINISHED_ATTR = 'data-finished';
 
 function isActive(message) {
   return Boolean(message?.active);
@@ -144,18 +149,11 @@ function elapsedHTML(seconds) {
   return `<span class="elapsed">${escapeHTML(formatElapsed(seconds))}</span>`;
 }
 
-function bodyHTML(message) {
-  if (isThinking(message)) return thinkingBodyHTML(message);
-  return renderMarkdownBlocks(message?.content || '');
-}
-
 function contentHTML(message) {
-  const raw = bodyHTML(message);
-  const enhanced = cachedEnhancement(raw);
-  if (enhanced !== undefined) {
-    return { html: `<div class="msg-content" ${ENHANCED_ATTR}>${enhanced}</div>`, raw: undefined };
-  }
-  return { html: `<div class="msg-content">${raw}</div>`, raw };
+  const body = isThinking(message)
+    ? thinkingBodyHTML(message)
+    : renderMarkdownBlocks(message?.content || '');
+  return `<div class="msg-content">${body}</div>`;
 }
 
 /* ------------------------------------------------------------------ *
@@ -216,7 +214,11 @@ function callTimeHTML(call, status) {
 function toolCallBodyHTML(call) {
   const parts = [];
   const request = toolCallRequestMarkdown(call);
-  if (request) parts.push(`<div class="tool-call-request">${renderMarkdown(request)}</div>`);
+  if (request) {
+    // A pending call is still arriving: its request changes with every update.
+    const draft = callStatusOf(call) === 'pending';
+    parts.push(`<div class="tool-call-request">${renderMarkdown(request, { draft })}</div>`);
+  }
 
   if (typeof call.result === 'string') {
     parts.push(`<div class="tool-call-result">${renderMarkdown(call.result || '*Empty result.*')}</div>`);
@@ -317,7 +319,7 @@ function thinkingLabelHTML(message) {
   return reasoned ? 'Thought' : 'Thinking';
 }
 
-function thinkingMarkup(message, index) {
+function thinkingRowHTML(message, index) {
   const expandable = isCollapsible(message);
   const collapsed = isCollapsed(message);
   const showBody = expandable && !collapsed;
@@ -343,93 +345,128 @@ function thinkingMarkup(message, index) {
   if (collapsed) classes.push('collapsed');
   if (!showBody) classes.push('headline-only');
 
-  const body = showBody ? contentHTML(message) : null;
-
-  return {
-    html: `
+  return `
     <div class="${classes.join(' ')}" data-index="${index}">
       ${actions}
       ${meta}
-      ${body ? body.html : ''}
-    </div>`,
-    raw: body?.raw,
-  };
+      ${showBody ? contentHTML(message) : ''}
+    </div>`;
 }
 
 /* ------------------------------------------------------------------ *
  * Preamble
  * ------------------------------------------------------------------ */
 
-function preambleMarkup(message, index) {
+function preambleRowHTML(message, index) {
   const actions = isActive(message) ? '' : actionsBarHTML(message, false);
-  const body = contentHTML(message);
-  return {
-    html: `
+  return `
     <div class="msg thinking preamble" data-index="${index}">
       ${actions}
       <div class="msg-meta"><span>Assistant</span></div>
-      ${body.html}
-    </div>`,
-    raw: body.raw,
-  };
+      ${contentHTML(message)}
+    </div>`;
+}
+
+/* ------------------------------------------------------------------ *
+ * Streaming
+ * ------------------------------------------------------------------ */
+
+/** Stands for a round whose reasoning is streamed into place. */
+const STREAMED_ROUND = Symbol('streamed round');
+
+/** content node -> per shown round, the HTML it was built from, or `STREAMED_ROUND`. */
+const shownRounds = new WeakMap();
+
+function isOnlyReasoning(round) {
+  const calls = Array.isArray(round.calls) ? round.calls : [];
+  return Boolean(round.thinking) && !round.text && !calls.length;
+}
+
+function putRound(content, at, element) {
+  const existing = content.children[at];
+  if (existing) existing.replaceWith(element);
+  else content.appendChild(element);
+}
+
+/** Bring an open thinking box up to date, touching only the rounds that changed. */
+function streamThinking(content, message) {
+  let known = shownRounds.get(content);
+  if (!known) {
+    known = [];
+    shownRounds.set(content, known);
+    content.textContent = '';
+  }
+
+  const shown = roundsOf(message)
+    .map((round, index) => ({ round, index }))
+    .filter(({ round }) => roundHasOutput(round));
+
+  shown.forEach(({ round, index }, at) => {
+    if (at === shown.length - 1 && isOnlyReasoning(round)) {
+      if (known[at] !== STREAMED_ROUND) {
+        putRound(
+          content,
+          at,
+          fromHTML('<div class="thinking-round"><div class="thinking-reasoning"></div></div>'),
+        );
+        known[at] = STREAMED_ROUND;
+      }
+      streamMarkdownInto(content.children[at].firstElementChild, round.thinking, { wrap: false });
+      return;
+    }
+
+    const html = roundHTML(round, index);
+    if (known[at] === html) return;
+    const element = fromHTML(html);
+    putRound(content, at, element);
+    typesetWithin(element);
+    known[at] = html;
+  });
+
+  known.length = shown.length;
+  while (content.children.length > shown.length) content.lastElementChild.remove();
 }
 
 /* ------------------------------------------------------------------ *
  * Public API
  * ------------------------------------------------------------------ */
 
-export function messageMarkup(message, index, { editing = false } = {}) {
-  if (isThinking(message)) return thinkingMarkup(message, index);
-  if (isPreamble(message)) return preambleMarkup(message, index);
+export function messageHTML(message, index, { editing = false } = {}) {
+  if (isThinking(message)) return thinkingRowHTML(message, index);
+  if (isPreamble(message)) return preambleRowHTML(message, index);
 
-  const body = contentHTML(message);
-  return {
-    html: `
+  return `
     <div class="msg ${escapeHTML(message.role)}${editing ? ' editing' : ''}" data-index="${index}">
       ${actionsBarHTML(message, editing)}
       <div class="msg-meta">
         ${roleSelectHTML(message)}
       </div>
-      ${body.html}
+      ${contentHTML(message)}
       ${attachmentsHTML(message, { editing })}
-    </div>`,
-    raw: body.raw,
-  };
+    </div>`;
 }
 
-export function messageHTML(message, index, options) {
-  return messageMarkup(message, index, options).html;
-}
-
-export function bindRow(row, raw) {
-  if (row && typeof raw === 'string') rawOfRow.set(row, raw);
-}
-
-export function isRowEnhanced(row) {
+/** Whether a row has been finished, or has no content to finish. */
+export function isRowFinished(row) {
   const content = row?.querySelector(':scope > .msg-content');
-  return !content || content.hasAttribute(ENHANCED_ATTR);
+  return !content || content.hasAttribute(FINISHED_ATTR);
 }
 
-export function enhanceRow(row) {
+/**
+ * Typeset a row that is in the page and make its long code collapsible.
+ * Returns the code blocks to pass to `syncCodeOverlays`.
+ */
+export function finishRow(row, options) {
   const content = row?.querySelector(':scope > .msg-content');
   if (!content) return [];
-  const raw = content.hasAttribute(ENHANCED_ATTR) ? undefined : rawOfRow.get(row);
-  rawOfRow.delete(row);
-  return enhanceContent(content, raw);
-}
-
-function elementFrom(html) {
-  const template = document.createElement('template');
-  template.innerHTML = html.trim();
-  return template.content.firstElementChild;
+  content.setAttribute(FINISHED_ATTR, '');
+  return finishContent(content, options);
 }
 
 export function mountMessage(container, message, index, options) {
-  const { html, raw } = messageMarkup(message, index, options);
-  const element = elementFrom(html);
+  const element = fromHTML(messageHTML(message, index, options));
   container.appendChild(element);
-  bindRow(element, raw);
-  syncCodeOverlays(enhanceRow(element));
+  syncCodeOverlays(finishRow(element));
   return element;
 }
 
@@ -437,27 +474,15 @@ export function hasMessageElement(index) {
   return Boolean(rowAt(index));
 }
 
-export function updateMessageContent(index, message, { final = true } = {}) {
+/**
+ * Show what has arrived so far of a message that is still being written.
+ * Only what changed is redrawn. Null when the row has no content to update.
+ */
+export function streamMessageContent(index, message) {
   const content = rowAt(index)?.querySelector(':scope > .msg-content');
   if (!content) return null;
-
-  const raw = bodyHTML(message);
-  if (!final) {
-    content.removeAttribute(ENHANCED_ATTR);
-    content.innerHTML = raw;
-    return content;
-  }
-
-  const enhanced = cachedEnhancement(raw);
-  if (enhanced !== undefined) {
-    content.innerHTML = enhanced;
-    content.setAttribute(ENHANCED_ATTR, '');
-    syncCodeOverlays(enhanceContent(content));
-  } else {
-    content.removeAttribute(ENHANCED_ATTR);
-    content.innerHTML = raw;
-    syncCodeOverlays(enhanceContent(content, raw));
-  }
+  if (isThinking(message)) streamThinking(content, message);
+  else streamMarkdownInto(content, message?.content || '');
   return content;
 }
 
@@ -474,12 +499,10 @@ export function replaceMessage(message, index, options) {
   const codeState = codeCollapseState(existing);
   const height = existing.offsetHeight;
 
-  const { html, raw } = messageMarkup(message, index, options);
-  const element = elementFrom(html);
+  const element = fromHTML(messageHTML(message, index, options));
   if (height > 0) element.style.containIntrinsicSize = `auto ${height}px`;
   existing.replaceWith(element);
-  bindRow(element, raw);
-  syncCodeOverlays(enhanceRow(element));
+  syncCodeOverlays(finishRow(element));
   restoreCodeCollapseState(element, codeState);
   return element;
 }

@@ -1,8 +1,6 @@
-// Order matters: the manual flag, then core, then grammars (which register
-// themselves against the global Prism that core installs).
-import './prism-manual.js';
-import Prism from 'prismjs';
-import 'prismjs/themes/prism.min.css';
+// Order matters: core first (which sets the manual flag and the global),
+// then grammars, which register themselves against that global.
+import { Prism } from './prism-core.js';
 
 // The CDN autoloader fetches grammars on demand and cannot be bundled, so the
 // supported set is explicit. Dependencies come first (clike before javascript,
@@ -34,4 +32,3 @@ import 'prismjs/components/prism-ini.js';
 import 'prismjs/components/prism-regex.js';
 
 export { Prism };
-

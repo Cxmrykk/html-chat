@@ -4,7 +4,7 @@ import { isModelOutput } from '../core/roles.js';
 import { renderChatList, updateChatStats } from './components/chat-list.js';
 import {
   replaceMessage,
-  updateMessageContent,
+  streamMessageContent,
   hasMessageElement,
   isCollapsed,
 } from './components/message.js';
@@ -20,9 +20,11 @@ import {
 import { renderConnectionForm } from './components/connection-form.js';
 import { syncAttachmentImages, syncExpandedImage } from './components/attachments.js';
 import { syncEditSelection } from './components/edit-selection.js';
+import { showNotice } from './components/notice.js';
 import {
   renderChatView,
   appendMessageToView,
+  applyTypesetToView,
   scrollToMessage,
   isPinnedToBottom,
   scrollToBottom,
@@ -115,7 +117,7 @@ function renderMessage(index, { streaming = false, anchored = false } = {}) {
   const pinned = isPinnedToBottom();
 
   if (streaming) {
-    if (!updateMessageContent(index, message, { final: false })) {
+    if (!streamMessageContent(index, message)) {
       showTranscript({ preserveScroll: true });
     }
   } else {
@@ -154,6 +156,21 @@ function flushImages() {
   queuedImages.clear();
   if (state.session.view === 'chat' && hashes.length) syncAttachmentImages(hashes);
   renderComposerAttachments();
+}
+
+/* ------------------------------------------------------------------ *
+ * Typeset math and code
+ * ------------------------------------------------------------------ */
+
+/** Results from every worker that land within one frame go in together. */
+let queuedTypeset = [];
+let typesetFrame = 0;
+
+function flushTypeset() {
+  typesetFrame = 0;
+  const entries = queuedTypeset;
+  queuedTypeset = [];
+  applyTypesetToView(entries);
 }
 
 export function installBindings() {
@@ -223,6 +240,11 @@ export function installBindings() {
     if (!imagesFrame) imagesFrame = requestAnimationFrame(flushImages);
   });
 
+  on(EVENTS.TYPESET, ({ entries }) => {
+    queuedTypeset.push(...entries);
+    if (!typesetFrame) typesetFrame = requestAnimationFrame(flushTypeset);
+  });
+
   on(EVENTS.SESSION, () => {
     applyChromeState();
     renderMainView({ ifStale: true });
@@ -249,6 +271,13 @@ export function installBindings() {
     updateModelDropdown();
     renderConnectionForm();
     if (state.session.view === 'settings') renderSettingsView();
+  });
+
+  on(EVENTS.SAVE_FAILED, ({ what }) => {
+    showNotice(
+      `Could not save ${what}. Recent changes may be lost when this page closes: ` +
+        'export anything important, and check that the browser has storage left.',
+    );
   });
 
   on(EVENTS.SESSION, renderSettingsEditor);

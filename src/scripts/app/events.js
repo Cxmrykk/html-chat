@@ -1,9 +1,10 @@
 import { $ } from '../ui/dom.js';
 import { runCommand } from './commands.js';
+import { timed } from './timing.js';
 import { EVENTS } from '../store/events.js';
 import { state, emit, setSession, persistPrefs } from '../store/state.js';
 import { rememberExpandedScroll } from '../ui/components/attachments.js';
-import { trimScrollSlack } from '../ui/views/chat-view.js';
+import { trimScrollSlack, prewarmChat } from '../ui/views/chat-view.js';
 import {
   toggleCodeBlock,
   syncCodeOverlay,
@@ -38,47 +39,57 @@ function contextFor(element, event) {
   };
 }
 
+/** Run the command an element names. */
+function dispatch(element, event) {
+  const name = element.dataset.command;
+  return timed(name, () => runCommand(name, contextFor(element, event)));
+}
+
 /**
  * Commands that run when a mouse or pen button goes down rather than on the
- * click. Their elements live in rows a streaming reply redraws many times a
- * second: the header pressed may be gone before the button comes back up,
- * and then no click ever fires. Opening a tool call while it streams in, or
- * a thinking box while it thinks, must not depend on luck. Touch and the
- * keyboard still go through `click`.
+ * click. Opening or closing a box, because rows a streaming reply redraws
+ * many times a second may be gone before the button comes back up, and then
+ * no click ever fires. Opening a chat from the sidebar, because the time the
+ * button is held is time the chat could already be showing. Touch and the
+ * keyboard still go through `click`, so scrolling the list by touch opens
+ * nothing.
  */
 const PRESS_COMMANDS = new Set(['message.toggleCall', 'message.toggleCollapsed']);
-/** A click this soon after a press that already ran its command is that same press. */
-const PRESS_CLICK_MS = 1000;
+
+function runsOnPress(target) {
+  if (PRESS_COMMANDS.has(target.dataset.command)) return true;
+  return target.dataset.command === 'chat.open' && Boolean(target.closest('#chat-list'));
+}
 
 function installCommandDelegation() {
-  let pressedAt = -Infinity;
+  /** Whether the latest press already ran its command, so its click must not. */
+  let pressRan = false;
 
   document.addEventListener('pointerdown', (event) => {
+    pressRan = false;
     if (event.button !== 0 || event.pointerType === 'touch') return;
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     const target = event.target.closest('[data-command]');
-    if (!target || !PRESS_COMMANDS.has(target.dataset.command)) return;
+    if (!target || !runsOnPress(target)) return;
     if (event.target.matches('input, textarea, select')) return;
-    pressedAt = performance.now();
-    runCommand(target.dataset.command, contextFor(target, event));
+    pressRan = true;
+    dispatch(target, event);
   });
 
   document.addEventListener('click', (event) => {
-    // The click that ends a press that already ran its command, wherever it
-    // lands: the row under the cursor may have changed since the press.
-    if (performance.now() - pressedAt < PRESS_CLICK_MS) {
-      const pressTarget = event.target.closest('[data-command]');
-      if (!pressTarget || PRESS_COMMANDS.has(pressTarget.dataset.command)) {
-        pressedAt = -Infinity;
-        return;
-      }
-    }
     const target = event.target.closest('[data-command]');
+    // The click that ends a press that already ran its command, wherever it
+    // lands: what is under the cursor may have changed since the press. A
+    // click made with the keyboard (`detail` 0) belongs to no press.
+    if (pressRan && event.detail !== 0) {
+      pressRan = false;
+      if (!target || runsOnPress(target)) return;
+    }
     if (!target) return;
     // A form control inside a command element (the role select in an open
     // thinking header) must not trigger it.
     if (event.target.matches('input, textarea, select')) return;
-    runCommand(target.dataset.command, contextFor(target, event));
+    dispatch(target, event);
   });
 
   // Catch Ctrl+Click specifically on the model select so we don't open the native dropdown
@@ -93,7 +104,7 @@ function installCommandDelegation() {
   document.addEventListener('change', (event) => {
     const cmdElement = event.target.closest('select[data-command], input[data-command]');
     if (cmdElement) {
-      runCommand(cmdElement.dataset.command, contextFor(cmdElement, event));
+      dispatch(cmdElement, event);
       return;
     }
     if (event.target.classList.contains('role-select')) {
@@ -105,6 +116,37 @@ function installCommandDelegation() {
         index: Number.parseInt(message.dataset.index, 10),
       });
     }
+  });
+}
+
+/** How long the mouse rests on a chat before it is made ready to open. */
+const PREWARM_DELAY_MS = 60;
+
+/** Get a chat ready while the mouse is over it, ahead of the click. */
+function installChatPrewarm() {
+  const list = $('#chat-list');
+  if (!list) return;
+
+  let hovered = null;
+  let timer = null;
+
+  list.addEventListener(
+    'pointerover',
+    (event) => {
+      if (event.pointerType === 'touch') return;
+      const id = event.target.closest('.chat-item')?.dataset.id ?? null;
+      if (id === hovered) return;
+      hovered = id;
+      clearTimeout(timer);
+      if (id && id !== state.data.currentChatId) {
+        timer = setTimeout(() => prewarmChat(id), PREWARM_DELAY_MS);
+      }
+    },
+    { passive: true },
+  );
+  list.addEventListener('pointerleave', () => {
+    hovered = null;
+    clearTimeout(timer);
   });
 }
 
@@ -430,6 +472,7 @@ function installEditorBindings() {
 
 export function installEventHandlers() {
   installCommandDelegation();
+  installChatPrewarm();
   installEditSelection();
   installCodeCollapseDelegation();
   installScrollTracking();

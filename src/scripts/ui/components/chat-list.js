@@ -14,7 +14,7 @@ import {
 } from '../../core/chat-summary.js';
 import { sendsGeneratedImages } from '../../services/images.js';
 import { generationSpeed, speedShown, isMeasuringSpeed } from '../../services/speed.js';
-import { setMarqueeText, pruneMarquees } from '../marquee.js';
+import { setMarqueeTexts, pruneMarquees } from '../marquee.js';
 import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '../icons.js';
 
 /**
@@ -37,10 +37,19 @@ import { ICON_RENAME, ICON_DELETE, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP } from '..
  *
  * With Chat Date Groups on, the chats sit under foldable date headings; a
  * folded group still shows the open chat.
+ *
+ * The items are only rebuilt when the list itself changed. Which chat is
+ * open, and every label, are painted onto the items there are, so switching
+ * chats touches two of them however long the list is.
  */
 
 const ITEM_HINT = 'Export: Alt+Click · Copy transcript: Ctrl+Click';
 const PENDING_LABEL = '…';
+
+/** The markup the list was last built from. */
+let drawnHTML = null;
+/** Label element -> what was last painted into it. */
+const painted = new WeakMap();
 
 function setting(key) {
   return pickBoolean(true, state.data.config[key], GLOBAL_SETTINGS[key].default);
@@ -125,14 +134,10 @@ function labelOf(chat, summary) {
   return { text: summary.label, isName: false };
 }
 
+/** Holds nothing that changes without the list changing: the rest is painted on. */
 function chatItemHTML(chat) {
-  const id = escapeHTML(chat.id);
-  const classes = ['chat-item'];
-  if (chat.id === state.data.currentChatId) classes.push('active');
-  if (chatName(chat)) classes.push('named');
-
   return `
-    <div class="${classes.join(' ')}" data-id="${id}">
+    <div class="chat-item${chatName(chat) ? ' named' : ''}" data-id="${escapeHTML(chat.id)}">
       <div class="chat-item-title" data-command="chat.open">
         <span class="chat-label"></span>
       </div>
@@ -140,20 +145,38 @@ function chatItemHTML(chat) {
     </div>`;
 }
 
-/** Write a chat's label and tooltip into its item. */
-function paintItem(element, chat, generated = sendsGeneratedImages()) {
-  const summary = summaryOf(chat, generated);
-  const { text, isName } = labelOf(chat, summary);
+/**
+ * Bring items (`[[element, chat], ...]`) up to date: which is open, their
+ * labels and their tooltips. A label that already reads right is left alone,
+ * and the others are measured together before any is written.
+ */
+function paintItems(items, generated = sendsGeneratedImages()) {
+  const labels = [];
 
-  const label = element.querySelector('.chat-label');
-  if (label) {
-    label.classList.toggle('is-name', isName);
-    setMarqueeText(label, text);
+  for (const [element, chat] of items) {
+    const active = chat.id === state.data.currentChatId;
+    element.classList.toggle('active', active);
+
+    const summary = summaryOf(chat, generated);
+    const { text, isName } = labelOf(chat, summary);
+
+    const label = element.querySelector('.chat-label');
+    if (label) {
+      label.classList.toggle('is-name', isName);
+      // The open chat is bold, so the same text may no longer fit.
+      const stamp = `${active}\u0000${isName}\u0000${text}`;
+      if (painted.get(label) !== stamp) {
+        painted.set(label, stamp);
+        labels.push([label, text]);
+      }
+    }
+
+    const title = element.querySelector('.chat-item-title');
+    const tooltip = itemTooltip(summary, isName ? '' : chatName(chat));
+    if (title && title.title !== tooltip) title.title = tooltip;
   }
 
-  const title = element.querySelector('.chat-item-title');
-  const tooltip = itemTooltip(summary, isName ? '' : chatName(chat));
-  if (title && title.title !== tooltip) title.title = tooltip;
+  setMarqueeTexts(labels);
 }
 
 function groupHeadingHTML(label, collapsed) {
@@ -181,26 +204,30 @@ function groupedHTML(chats) {
     .join('');
 }
 
+function listHTML(chats) {
+  if (!chats.length) return '<p class="list-empty">No chats. Start a new one.</p>';
+  return isGrouped() ? groupedHTML(chats) : chats.map(chatItemHTML).join('');
+}
+
 export function renderChatList() {
   const list = $('#chat-list');
   if (!list) return;
 
   const chats = state.data.chats;
-  if (!chats.length) {
-    list.innerHTML = '<p class="list-empty">No chats. Start a new one.</p>';
+  const html = listHTML(chats);
+  if (html !== drawnHTML) {
+    list.innerHTML = html;
+    drawnHTML = html;
     pruneMarquees();
-    return;
   }
 
-  list.innerHTML = isGrouped() ? groupedHTML(chats) : chats.map(chatItemHTML).join('');
-  pruneMarquees();
-
-  const generated = sendsGeneratedImages();
   const byId = new Map(chats.map((chat) => [chat.id, chat]));
+  const items = [];
   for (const element of list.querySelectorAll('.chat-item[data-id]')) {
     const chat = byId.get(element.dataset.id);
-    if (chat) paintItem(element, chat, generated);
+    if (chat) items.push([element, chat]);
   }
+  paintItems(items);
 }
 
 /**
@@ -214,7 +241,7 @@ export function updateChatStats(id) {
 
   const selector = CSS.escape(id);
   const item = $('#chat-list')?.querySelector(`.chat-item[data-id="${selector}"]`);
-  if (item) paintItem(item, chat);
+  if (item) paintItems([[item, chat]]);
 
   if (state.session.view === 'chats') {
     const label = chatStatsLabel(chat);

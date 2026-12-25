@@ -12,6 +12,10 @@
  * be sized by the text written into it: a select is given an explicit width,
  * and a text element must be stretched by its container.
  *
+ * Reading an element's width after writing to another makes the browser lay
+ * the page out again, so labels set together (`setMarqueeTexts`) are all
+ * measured first and written afterwards: one layout, not one per label.
+ *
  * Labels that are rebuilt often (the chat list) leave old elements behind;
  * `pruneMarquees` lets go of every one no longer in the document.
  */
@@ -95,10 +99,13 @@ function advance(entry) {
   render(entry);
 }
 
-function render(entry) {
+/** Everything read from the page to draw an entry. */
+function metricsOf(entry) {
+  return { width: entry.available() - SAFETY_PX, font: fontOf(entry.element) };
+}
+
+function render(entry, { width, font } = metricsOf(entry)) {
   stop(entry);
-  const width = entry.available() - SAFETY_PX;
-  const font = fontOf(entry.element);
 
   if (entry.paused || width <= 0 || measure(entry.full, font) <= width) {
     entry.offset = 0;
@@ -116,19 +123,23 @@ function render(entry) {
   if (!still) schedule(entry, end ? END_PAUSE_MS : STEP_MS);
 }
 
+/** Draw several entries: every measurement first, then every write. */
+function renderAll(list) {
+  const metrics = list.map(metricsOf);
+  list.forEach((entry, i) => render(entry, metrics[i]));
+}
+
 function observe(element) {
   if (typeof ResizeObserver === 'undefined') return;
   if (!observer) {
     observer = new ResizeObserver((records) => {
-      for (const record of records) {
-        const entry = entries.get(record.target);
-        if (entry) render(entry);
-      }
+      renderAll(records.map((record) => entries.get(record.target)).filter(Boolean));
     });
   }
   observer.observe(element);
 }
 
+/** The entry of an element, holding what it should read. Draws nothing. */
 function track(element, full, write, available) {
   let entry = entries.get(element);
   if (!entry) {
@@ -153,8 +164,6 @@ function track(element, full, write, available) {
     entry.offset = 0;
     entry.atEnd = false;
   }
-
-  render(entry);
   return entry;
 }
 
@@ -162,12 +171,10 @@ function track(element, full, write, available) {
  * Text elements
  * ------------------------------------------------------------------ */
 
-export function setMarqueeText(element, text) {
-  if (!element) return;
-  const full = String(text ?? '');
-  track(
+function trackText(element, text) {
+  return track(
     element,
-    full,
+    String(text ?? ''),
     (value) => {
       if (element.textContent !== value) element.textContent = value;
     },
@@ -176,6 +183,15 @@ export function setMarqueeText(element, text) {
       return element.clientWidth - px(style.paddingLeft) - px(style.paddingRight);
     },
   );
+}
+
+/** Set several labels at once: `[[element, text], ...]`. */
+export function setMarqueeTexts(pairs) {
+  renderAll(pairs.filter(([element]) => element).map(([element, text]) => trackText(element, text)));
+}
+
+export function setMarqueeText(element, text) {
+  setMarqueeTexts([[element, text]]);
 }
 
 /* ------------------------------------------------------------------ *
@@ -239,16 +255,18 @@ export function syncSelectMarquee(select) {
 
   sizeSelect(select, options);
 
-  track(
-    select,
-    selected?.dataset.label ?? '',
-    (value) => {
-      const current = select.options[select.selectedIndex];
-      if (current && current.textContent !== value) current.textContent = value;
-    },
-    () => {
-      const style = getComputedStyle(select);
-      return select.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - SELECT_ARROW_PX;
-    },
+  render(
+    track(
+      select,
+      selected?.dataset.label ?? '',
+      (value) => {
+        const current = select.options[select.selectedIndex];
+        if (current && current.textContent !== value) current.textContent = value;
+      },
+      () => {
+        const style = getComputedStyle(select);
+        return select.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - SELECT_ARROW_PX;
+      },
+    ),
   );
 }

@@ -1,3 +1,4 @@
+import '../vendor/styles.js';
 import { state, setSession, flushPersistence } from '../store/state.js';
 import * as configRepo from '../data/config-repo.js';
 import * as chatsRepo from '../data/chats-repo.js';
@@ -5,6 +6,7 @@ import * as prefsRepo from '../data/prefs-repo.js';
 import { purgeRetiredData } from '../data/retired-repo.js';
 import { ensureActiveModel, refreshModels } from '../services/models.js';
 import { purgeOldChats } from '../services/conversation.js';
+import { warmTypesetter } from '../services/typesetter.js';
 import { syncVideoFrames } from '../services/video-frames.js';
 import { recoverVideoJobs } from '../services/tools/videos.js';
 import { installBindings, renderAll } from '../ui/bindings.js';
@@ -21,7 +23,7 @@ function purgeQuietly(options) {
   return purgeOldChats(options).catch((error) => console.error('Auto-Purge failed:', error));
 }
 
-/** Chats are saved a moment after they change; whatever is still waiting goes now. */
+/** Everything is saved a moment after it changes; whatever is still waiting goes now. */
 function installPersistenceFlush() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushPersistence();
@@ -32,6 +34,9 @@ function installPersistenceFlush() {
 }
 
 async function init() {
+  // Starts while storage is being read, so it is ready for the first chat.
+  warmTypesetter();
+
   const [config, chats, prefs] = await Promise.all([
     configRepo.loadConfig(),
     chatsRepo.loadChats(),
@@ -43,9 +48,7 @@ async function init() {
   state.data.currentChatId =
     prefs.currentChatId || (state.data.chats.length ? state.data.chats[0].id : null);
 
-  // Before anything renders: a chat left open long ago is purged like any other.
-  await purgeQuietly({ keepCurrent: false });
-
+  // Before the purge, which may save the preferences.
   setSession(
     {
       sidebarHidden: prefs.sidebarHidden,
@@ -55,6 +58,9 @@ async function init() {
     },
     { silent: true },
   );
+
+  // Before anything renders: a chat left open long ago is purged like any other.
+  await purgeQuietly({ keepCurrent: false });
 
   hydrateConnectionForm();
   // The cached list (or legacy migration) may already point somewhere stale.

@@ -1,0 +1,24 @@
+/* A message over the page, for trouble such as a failed save. */
+.notice {
+  position: fixed;
+  left: 50%;
+  bottom: 1rem;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(640px, calc(100vw - 2rem));
+  padding: 10px 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--role-error);
+  background: var(--role-error-bg);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.9em;
+}
+
+.notice button {
+  flex-shrink: 0;
+}

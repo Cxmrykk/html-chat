@@ -174,17 +174,37 @@ export function ensureChatStats(chat) {
 
 /* ------------------------------------------------------------------ *
  * Persistence
+ *
+ * Nothing on screen ever waits for storage. Every `persist*` function only
+ * queues a write and resolves at once, so a caller that awaits one goes on
+ * within the same frame. The write happens after the page has painted, reads
+ * the state as it is by then, and so covers every change made meanwhile.
+ *
+ * A write that fails is announced with `EVENTS.SAVE_FAILED`: the user has
+ * already seen the change take effect, and must hear that it will not last.
+ * `flushPersistence` starts everything still queued, for a page going away.
  * ------------------------------------------------------------------ */
 
-const PERSIST_DELAY_MS = 300;
+/** Chats change often while a reply is worked on, and are large. */
+const CHAT_DELAY_MS = 300;
+/** Long enough to paint first, short enough that little is ever at risk. */
+const SAVE_DELAY_MS = 50;
 
+/** Chat id -> the timer of its queued write. */
 const pendingWrites = new Map();
+/** Name -> { timer, run }, for everything that is not a chat. */
+const pendingSaves = new Map();
+
+function reportFailure(what, error) {
+  console.error(`Could not save ${what}:`, error);
+  emit(EVENTS.SAVE_FAILED, { what });
+}
 
 function queueWrite(id) {
   if (pendingWrites.has(id)) return;
   pendingWrites.set(
     id,
-    setTimeout(() => writeChat(id), PERSIST_DELAY_MS),
+    setTimeout(() => whenIdle(() => writeChat(id)), CHAT_DELAY_MS),
   );
 }
 
@@ -196,21 +216,37 @@ function writeChat(id) {
   const chat = findChat(id);
   if (!chat) return Promise.resolve();
   if (staleStats.has(id) || !isCurrentStats(chat.stats)) refreshStats(chat);
-  return chatsRepo
-    .saveChat(chat)
-    .catch((error) => console.error(`Could not save chat ${id}:`, error));
+  return chatsRepo.saveChat(chat).catch((error) => reportFailure('a chat', error));
+}
+
+function queueSave(what, run) {
+  if (!pendingSaves.has(what)) {
+    pendingSaves.set(what, { run, timer: setTimeout(() => runSave(what), SAVE_DELAY_MS) });
+  }
+  return Promise.resolve();
+}
+
+function runSave(what) {
+  const save = pendingSaves.get(what);
+  if (!save) return Promise.resolve();
+  clearTimeout(save.timer);
+  pendingSaves.delete(what);
+  return save.run().catch((error) => reportFailure(what, error));
 }
 
 export function flushPersistence() {
-  return Promise.all([...pendingWrites.keys()].map(writeChat));
+  return Promise.all([
+    ...[...pendingSaves.keys()].map(runSave),
+    ...[...pendingWrites.keys()].map(writeChat),
+  ]);
 }
 
 export function persistConfig() {
-  return configRepo.saveConfig(state.data.config);
+  return queueSave('your settings', () => configRepo.saveConfig(state.data.config));
 }
 
 export function persistChatIndex() {
-  return chatsRepo.saveChatIndex(state.data.chats);
+  return queueSave('the chat list', () => chatsRepo.saveChatIndex(state.data.chats));
 }
 
 export function persistChat(id = state.data.currentChatId) {
@@ -222,13 +258,15 @@ export function persistChat(id = state.data.currentChatId) {
 }
 
 export function persistPrefs() {
-  return prefsRepo.savePrefs({
-    sidebarHidden: state.session.sidebarHidden,
-    chatHidden: state.session.chatHidden,
-    promptHeight: state.session.promptHeight,
-    currentChatId: state.data.currentChatId,
-    theme: state.session.theme,
-  });
+  return queueSave('your preferences', () =>
+    prefsRepo.savePrefs({
+      sidebarHidden: state.session.sidebarHidden,
+      chatHidden: state.session.chatHidden,
+      promptHeight: state.session.promptHeight,
+      currentChatId: state.data.currentChatId,
+      theme: state.session.theme,
+    }),
+  );
 }
 
 export async function persistCurrentChat() {

@@ -1,15 +1,10 @@
 import { $ } from '../dom.js';
-import { state, currentChat } from '../../store/state.js';
+import { state, currentChat, findChat } from '../../store/state.js';
 import { isThinking } from '../../core/roles.js';
 import { roundsOf } from '../../core/thinking.js';
-import {
-  messageMarkup,
-  bindRow,
-  enhanceRow,
-  isRowEnhanced,
-  mountMessage,
-} from '../components/message.js';
+import { messageHTML, finishRow, isRowFinished, mountMessage } from '../components/message.js';
 import { renderMarkdown, syncCodeOverlays } from '../markdown.js';
+import { applyTypeset, prewarmPieces } from '../typeset.js';
 import { holdScrollAnchoring } from '../code-collapse.js';
 import { rowAt } from '../rows.js';
 
@@ -18,7 +13,11 @@ import { rowAt } from '../rows.js';
  *
  * A long chat is not built all at once: its newest messages go in first, and
  * older ones are added above them in idle moments, with the view held still.
- * Rows added that way are typeset once they come near the screen.
+ * Rows added that way are finished (typeset, their code made collapsible)
+ * once they come near the screen.
+ *
+ * Math and highlighting arrive from the background after a row is shown, and
+ * are put in with the view held still too (`applyTypesetToView`).
  *
  * Toggling a box keeps the clicked header still on screen (`keepStill`).
  * When what follows it shrinks at the very bottom of the chat, there is no
@@ -40,7 +39,8 @@ const EMPTY_CHAT = '<p class="empty-chat-msg">It is empty in here. Send a prompt
 
 const STICK_THRESHOLD_PX = 48;
 
-const INITIAL_MIN_ROWS = 8;
+/** The first build stops here: enough text to fill any screen, in few enough rows to be instant. */
+const INITIAL_MIN_ROWS = 2;
 const INITIAL_WEIGHT = 60000;
 const INITIAL_MAX_ROWS = 120;
 const CHUNK_MAX_ROWS = 30;
@@ -79,23 +79,20 @@ function weightOf(message) {
   return (typeof message.content === 'string' ? message.content.length : 0) + 100;
 }
 
-function rowsMarkup(messages, from, to) {
-  const editing = state.session.editingMessageIndex;
+function rowsHTML(messages, from, to, editing = state.session.editingMessageIndex) {
   const parts = [];
-  const raws = [];
   for (let i = from; i < to; i++) {
-    const { html, raw } = messageMarkup(messages[i], i, { editing: editing === i });
-    parts.push(html);
-    raws.push(raw);
+    parts.push(messageHTML(messages[i], i, { editing: editing === i }));
   }
-  return { html: parts.join(''), raws };
+  return parts.join('');
 }
 
 function rowElements(container) {
   return [...container.children].filter((element) => element.hasAttribute('data-index'));
 }
 
-function initialStart(messages) {
+/** Where the newest messages worth building first begin. */
+function tailStart(messages) {
   let start = messages.length;
   let weight = 0;
   while (start > 0) {
@@ -104,7 +101,12 @@ function initialStart(messages) {
     start--;
     weight += weightOf(messages[start]);
   }
+  return start;
+}
 
+/** The same, reaching back to a message being edited or an image left open. */
+function initialStart(messages) {
+  let start = tailStart(messages);
   const editing = state.session.editingMessageIndex;
   if (Number.isInteger(editing)) start = Math.min(start, editing);
   const opened = state.session.expandedImage;
@@ -226,11 +228,12 @@ export function keepStill(find, change) {
 }
 
 /* ------------------------------------------------------------------ *
- * Typesetting near the view
+ * Finishing rows near the view
  * ------------------------------------------------------------------ */
 
-function enhanceRows(rows) {
-  syncCodeOverlays(rows.flatMap(enhanceRow));
+/** Newest first: opening a chat shows its end. */
+function finishRows(rows) {
+  syncCodeOverlays([...rows].reverse().flatMap((row) => finishRow(row)));
 }
 
 function onNear(entries) {
@@ -238,9 +241,9 @@ function onNear(entries) {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
     observer.unobserve(entry.target);
-    if (entry.target.isConnected && !isRowEnhanced(entry.target)) rows.push(entry.target);
+    if (entry.target.isConnected && !isRowFinished(entry.target)) rows.push(entry.target);
   }
-  if (rows.length) keepScroll($('#chat-container'), () => enhanceRows(rows));
+  if (rows.length) keepScroll($('#chat-container'), () => finishRows(rows));
 }
 
 function lazyObserver() {
@@ -252,26 +255,43 @@ function lazyObserver() {
 }
 
 function observeRows(rows) {
-  const pending = rows.filter((row) => !isRowEnhanced(row));
+  const pending = rows.filter((row) => !isRowFinished(row));
   if (!pending.length) return;
   const watcher = lazyObserver();
   if (!watcher) {
-    keepScroll($('#chat-container'), () => enhanceRows(pending));
+    keepScroll($('#chat-container'), () => finishRows(pending));
     return;
   }
   for (const row of pending) watcher.observe(row);
 }
 
-function enhanceNearView(container, rows) {
+function finishNearView(container, rows) {
   const box = container.getBoundingClientRect();
   const top = box.top - NEAR_PX;
   const bottom = box.bottom + NEAR_PX;
   const near = rows.filter((row) => {
-    if (isRowEnhanced(row)) return false;
+    if (isRowFinished(row)) return false;
     const rect = row.getBoundingClientRect();
     return rect.bottom >= top && rect.top <= bottom;
   });
-  if (near.length) enhanceRows(near);
+  if (near.length) finishRows(near);
+}
+
+/**
+ * Put math and code that finished typesetting into the rows waiting for it.
+ * The view stays still, or at the bottom when it is following a reply or
+ * showing a prompt that ends the chat.
+ */
+export function applyTypesetToView(entries) {
+  const container = $('#chat-container');
+  if (!container || state.session.view !== 'chat') {
+    applyTypeset(entries);
+    return;
+  }
+  const endsWithPrompt = Boolean(container.lastElementChild?.classList.contains('user'));
+  const follow = isPinnedToBottom() && (state.runtime.generation.active || endsWithPrompt);
+  keepScroll(container, () => applyTypeset(entries));
+  if (follow) scrollToBottom();
 }
 
 /* ------------------------------------------------------------------ *
@@ -319,13 +339,12 @@ function loadChunk(gen, { all = false } = {}) {
   }
   if (start === end) return;
 
-  const { html, raws } = rowsMarkup(messages, start, end);
+  const html = rowsHTML(messages, start, end);
   const rows = [];
   keepScroll(container, () => {
     first.insertAdjacentHTML('beforebegin', html);
     let row = first.previousElementSibling;
-    for (let i = raws.length - 1; i >= 0 && row; i--) {
-      bindRow(row, raws[i]);
+    for (let i = start; i < end && row; i++) {
       rows.push(row);
       row = row.previousElementSibling;
     }
@@ -339,6 +358,18 @@ function loadAll() {
   if (firstRendered <= 0) return;
   stopLoading();
   loadChunk(generation, { all: true });
+}
+
+/**
+ * Get a chat ready before it is opened: parse the messages that would show
+ * first and have their math and code typeset, so opening it finds both done.
+ */
+export function prewarmChat(id) {
+  whenIdle(() => {
+    const messages = findChat(id)?.messages;
+    if (!messages?.length || id === state.data.currentChatId) return;
+    prewarmPieces(rowsHTML(messages, tailStart(messages), messages.length, null));
+  });
 }
 
 /* ------------------------------------------------------------------ *
@@ -413,13 +444,9 @@ export function renderChatView({ preserveScroll = false } = {}) {
   }
 
   const start = preserveScroll ? 0 : initialStart(messages);
-  const { html, raws } = rowsMarkup(messages, start, messages.length);
-  container.innerHTML = banner + html;
+  container.innerHTML = banner + rowsHTML(messages, start, messages.length);
   firstRendered = start;
-
-  const rows = rowElements(container);
-  rows.forEach((row, i) => bindRow(row, raws[i]));
-  enhanceRows(rows);
+  finishRows(rowElements(container));
 
   if (preserveScroll) {
     container.scrollTop = previousScroll;
@@ -453,6 +480,6 @@ export function scrollToMessage(index, align = 'top') {
     container.scrollTop = align === 'bottom' ? container.scrollHeight : element.offsetTop - 15;
   };
   place();
-  enhanceNearView(container, rowElements(container));
+  finishNearView(container, rowElements(container));
   place();
 }
