@@ -1,0 +1,38 @@
+/* ------------------------------------------------------------------ *
+ * The part of an edited message the composer shows
+ * (ui/components/edit-viewport.js)
+ *
+ * One overlay per edited row: a solid bar over the row's dashed left border,
+ * and a tint over what is beside it. It lies above the content because code
+ * blocks have a background of their own, which would hide a tint behind them.
+ * The orange is translucent, so it suits both themes as it is.
+ * ------------------------------------------------------------------ */
+
+.edit-viewport {
+  position: absolute;
+  /* Over the row's 4px left border, which lies outside its padding box. */
+  left: -4px;
+  right: 0;
+  z-index: 4;
+  box-sizing: border-box;
+  min-height: 2px;
+  border-left: 4px solid #ff8800;
+  background: rgba(255, 136, 0, 0.14);
+  pointer-events: none;
+}
+
+/*
+ * `content-visibility: auto` clips a row to its padding box, which would cut
+ * off the bar over its border. `isolation` keeps the overlays' stacking order
+ * inside the row, as it was.
+ */
+#chat-container > .msg.editing {
+  content-visibility: visible;
+  isolation: isolate;
+}
+
+/* A preview sized to the lines being edited must not fade any of them out. */
+.msg-content pre.collapsible-code.collapsed.fitted + .code-collapse-overlay {
+  opacity: 0;
+}
+

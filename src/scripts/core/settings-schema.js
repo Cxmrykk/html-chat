@@ -424,6 +424,16 @@ export const GLOBAL_SETTINGS = {
       'Its name comes back once you open another chat or send a message. Click to switch.',
     display: showOnOff,
   },
+  editScrollSync: {
+    label: 'Edit Scroll Sync',
+    category: 'UI & Display',
+    type: 'boolean',
+    default: 'true',
+    tooltip:
+      'While you edit a message, scrolling or resizing the input box also scrolls the chat, keeping the part you are looking at (marked in orange) in view. ' +
+      'Scrolling the chat never scrolls the input box. Off, the orange mark still follows the input box, but the chat stays where it is. Click to switch.',
+    display: showOnOff,
+  },
   showGenerationSpeed: {
     label: 'Generation Speed',
     category: 'UI & Display',
@@ -515,3 +525,4 @@ export function describeSetting(schema, key, value) {
   const display = entry.display || showApiDefault;
   return display(value, entry);
 }
+

@@ -11,6 +11,10 @@ import { ICON_CHEVRON_DOWN } from './icons.js';
  * Only opening and closing it decide which lines the preview shows; where
  * they left it is kept on the block (`data-preview-top`, `-left`).
  *
+ * The one exception is an edit: while the composer shows part of a collapsed
+ * block, the preview is fitted to those lines (`fitPreview`), and goes back to
+ * how it was afterwards (`releasePreview`).
+ *
  * Its "origin" is where the top of its code sits on screen: the block's top
  * minus how far it is scrolled.
  *
@@ -49,6 +53,8 @@ import { ICON_CHEVRON_DOWN } from './icons.js';
 
 const FRAME_CLASS = 'code-collapse-frame';
 const OVERLAY_CLASS = 'code-collapse-overlay';
+/** A collapsed block sized to the lines being edited. */
+const FITTED_CLASS = 'fitted';
 
 /** Measurements disagree by fractions of a pixel; this much past a limit still fits. */
 const FIT_TOLERANCE_PX = 0.5;
@@ -211,6 +217,99 @@ export function setupCollapsibleCode(element, { autoCollapse, threshold, preview
 }
 
 /* ------------------------------------------------------------------ *
+ * Fitting a preview to the lines being edited
+ * ------------------------------------------------------------------ */
+
+function paddingOf(pre) {
+  const style = getComputedStyle(pre);
+  return {
+    top: Number.parseFloat(style.paddingTop) || 0,
+    bottom: Number.parseFloat(style.paddingBottom) || 0,
+  };
+}
+
+function lineHeightOf(pre, padding, lineCount) {
+  return Math.max(0, pre.scrollHeight - padding.top - padding.bottom) / Math.max(1, lineCount);
+}
+
+/**
+ * Where the lines of a block are: its `top` on screen and its `height`, the
+ * height of a line, and what lies above the first line and below the last
+ * (`insetTop`, `insetBottom`: border, padding, any scrollbar). `restInner` is
+ * the height a collapsed preview usually has for its lines.
+ */
+export function codeGeometry(pre, lineCount) {
+  const box = pre.getBoundingClientRect();
+  const padding = paddingOf(pre);
+  const lineHeight = lineHeightOf(pre, padding, lineCount);
+  const insetTop = pre.clientTop + padding.top;
+  const collapsed = pre.classList.contains('collapsed');
+  const rest = Number(pre.dataset.restHeight ?? pre.clientHeight);
+
+  return {
+    top: box.top,
+    height: box.height,
+    lineHeight,
+    insetTop,
+    insetBottom: collapsed
+      ? pre.clientTop + padding.bottom
+      : Math.max(0, box.height - insetTop - lineHeight * lineCount),
+    collapsed,
+    restInner: Math.max(0, rest - padding.top - padding.bottom),
+  };
+}
+
+/** Whether a preview is fitted right now. */
+export function isPreviewFitted(pre) {
+  return pre.classList.contains(FITTED_CLASS);
+}
+
+/**
+ * Size a collapsed preview to lines `from` to `to` (floats) of its
+ * `lineCount`, and scroll it to show them. It is never shorter than its usual
+ * height, and never taller than its code. With fewer lines than fill it,
+ * they are centred, as far as the ends of the code allow.
+ */
+export function fitPreview(pre, from, to, lineCount) {
+  if (!pre.classList.contains('collapsed')) return;
+
+  if (!isPreviewFitted(pre)) {
+    pre.dataset.restHeight = String(pre.clientHeight);
+    pre.dataset.restTop = String(pre.scrollTop);
+    pre.classList.add(FITTED_CLASS);
+  }
+
+  const padding = paddingOf(pre);
+  const around = padding.top + padding.bottom;
+  const lineHeight = lineHeightOf(pre, padding, lineCount);
+  const full = lineHeight * lineCount + around;
+  const rest = Math.min(full, Number(pre.dataset.restHeight) || 0);
+  const wanted = (to - from) * lineHeight + around;
+  const height = Math.min(full, Math.max(rest, wanted));
+  const top = Math.min(
+    full - height,
+    Math.max(0, from * lineHeight - (height - wanted) / 2),
+  );
+
+  setStyle(pre, 'maxHeight', `${height - around}px`);
+  pre.scrollTop = top;
+  pinPreview(pre);
+}
+
+/** Put a fitted preview back to its usual height, showing what it showed before. */
+export function releasePreview(pre) {
+  if (!isPreviewFitted(pre)) return;
+  const top = Number(pre.dataset.restTop) || 0;
+  pre.classList.remove(FITTED_CLASS);
+  pre.style.maxHeight = '';
+  delete pre.dataset.restHeight;
+  delete pre.dataset.restTop;
+  pre.scrollTop = top;
+  pinPreview(pre);
+  syncCodeOverlay(pre);
+}
+
+/* ------------------------------------------------------------------ *
  * Toggling
  * ------------------------------------------------------------------ */
 
@@ -235,7 +334,8 @@ function visibleArea(scroller) {
  * Keep the browser's scroll anchoring off until the frames after a change
  * have been laid out: it would otherwise apply a correction of its own after
  * ours, and the content would drift by a few pixels. Shared by everything
- * that keeps the transcript still by hand (`ui/views/chat-view.js`).
+ * that keeps the transcript still by hand (`ui/views/chat-view.js`), or
+ * scrolls it (`ui/components/edit-viewport.js`).
  */
 export function holdScrollAnchoring(scroller) {
   if (!scroller) return;
@@ -374,7 +474,8 @@ export function isOnScrollbar(pre, event) {
  * The state of every collapsible code block inside `element`, keyed by its
  * code text: whether it is collapsed, where it is scrolled, and where it was
  * opened. Taken before a row is rebuilt (entering or leaving an edit, say),
- * so the rebuilt row looks and behaves exactly as the old one did.
+ * so the rebuilt row looks and behaves exactly as the old one did. A preview
+ * fitted to an edit counts as scrolled to where it was before the fit.
  */
 export function codeCollapseState(element) {
   if (!element) return [];
@@ -383,7 +484,7 @@ export function codeCollapseState(element) {
     return {
       text: pre.textContent || '',
       collapsed,
-      scrollTop: collapsed ? pre.scrollTop : 0,
+      scrollTop: collapsed ? Number(pre.dataset.restTop ?? pre.scrollTop) : 0,
       scrollLeft: pre.scrollLeft,
       openedAt: pre.dataset.openedAt ?? null,
     };
@@ -427,3 +528,4 @@ export function restoreCodeCollapseState(element, saved) {
   }
   syncCodeOverlays(touched);
 }
+

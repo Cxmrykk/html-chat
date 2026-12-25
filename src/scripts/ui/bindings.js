@@ -20,6 +20,7 @@ import {
 import { renderConnectionForm } from './components/connection-form.js';
 import { syncAttachmentImages, syncExpandedImage } from './components/attachments.js';
 import { syncEditSelection } from './components/edit-selection.js';
+import { syncEditViewport } from './components/edit-viewport.js';
 import { showNotice } from './components/notice.js';
 import {
   renderChatView,
@@ -67,8 +68,14 @@ function showChats() {
   shownKey = chatsKey();
 }
 
-function syncRowOverlays() {
+/** The overlays of an edit. The band goes first: it may resize code blocks. */
+function syncEditOverlays() {
+  syncEditViewport();
   syncEditSelection();
+}
+
+function syncRowOverlays() {
+  syncEditOverlays();
   syncExpandedImage();
 }
 
@@ -226,7 +233,7 @@ export function installBindings() {
 
   on(EVENTS.EDIT, () => {
     renderInputArea();
-    syncEditSelection();
+    syncEditOverlays();
   });
 
   on(EVENTS.COMPOSER, () => {
@@ -284,3 +291,4 @@ export function installBindings() {
 
   return { scrollToMessage };
 }
+
